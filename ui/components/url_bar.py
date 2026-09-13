@@ -40,7 +40,7 @@ class URLBar(ctk.CTkFrame):
         self.columnconfigure(0, weight=1)
 
         # Label
-        label = ctk.CTkLabel(self, text="🔗  URL", font=theme.FONT_BODY, anchor="w")
+        label = ctk.CTkLabel(self, text="URL", font=theme.FONT_BODY, anchor="w")
         label.grid(row=0, column=0, columnspan=3, sticky="w", padx=4, pady=(0, 4))
 
         # Entry
@@ -58,7 +58,7 @@ class URLBar(ctk.CTkFrame):
         # Paste button
         self._paste_btn = ctk.CTkButton(
             self,
-            text="📋  วาง",
+            text="วาง",
             width=80,
             height=38,
             font=theme.FONT_BODY,

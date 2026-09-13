@@ -81,7 +81,7 @@ class App(ctk.CTk):
 
         settings_btn = ctk.CTkButton(
             top_bar,
-            text="⚙️",
+            text="⚙",
             width=42,
             height=38,
             font=(theme.FONT_FAMILY, 16),
@@ -127,8 +127,7 @@ class App(ctk.CTk):
         # ffmpeg warning
         if not self._queue.ffmpeg_available:
             self._set_status(
-                "⚠️  ไม่พบ ffmpeg — video-only streams อาจโหลดไม่ได้ "
-                "(ติดตั้ง ffmpeg แล้วตั้งค่าใน ⚙️)",
+                "[!] ไม่พบ ffmpeg — สามารถระบุตำแหน่งไฟล์ ffmpeg ได้ในเมนูตั้งค่า",
                 color=theme.WARNING,
             )
 
@@ -146,7 +145,7 @@ class App(ctk.CTk):
         self._preview.show_loading()
         self._format_sel.clear()
         self._url_bar.set_state(False)
-        self._set_status("🔍  กำลังดึงข้อมูล…")
+        self._set_status("กำลังดึงข้อมูล...")
 
         self._fetcher.fetch(
             url,
@@ -167,8 +166,7 @@ class App(ctk.CTk):
 
         if media.is_playlist:
             self._set_status(
-                f"📋  Playlist: {media.playlist_count or '?'} รายการ — "
-                "กด ดาวน์โหลด เพื่อโหลดทั้ง playlist"
+                f"Playlist: {media.playlist_count or '?'} รายการ — กดดาวน์โหลดเพื่อเริ่มโหลดทั้งชุด"
             )
             # สร้าง FormatOption dummy สำหรับ playlist (ใช้ best quality)
             from core.fetcher import FormatOption
@@ -188,7 +186,7 @@ class App(ctk.CTk):
         else:
             self._format_sel.update_formats(media.formats)
             count = len(media.formats)
-            self._set_status(f"✅  พบ {count} format", color=theme.SUCCESS)
+            self._set_status(f"พร้อมดาวน์โหลด ({count} รูปแบบ)", color=theme.SUCCESS)
 
     def _show_fetch_error(self, msg: str) -> None:
         self._url_bar.set_state(True)
@@ -229,7 +227,7 @@ class App(ctk.CTk):
             self._queue.add_job(job)
             self._dl_queue_panel.add_job(job)
 
-        self._set_status(f"✅  เพิ่ม {len(urls)} รายการเข้าคิว", color=theme.SUCCESS)
+        self._set_status(f"เพิ่ม {len(urls)} รายการเข้าคิวเรียบร้อย", color=theme.SUCCESS)
 
     # ------------------------------------------------------------------
     # Queue callbacks (called from worker thread → use .after())

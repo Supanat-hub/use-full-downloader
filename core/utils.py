@@ -91,16 +91,34 @@ _WINDOWS_COMMON_PATHS = [
 def detect_ffmpeg() -> str | None:
     """
     ค้นหา ffmpeg binary ตาม:
-    1. PATH (shutil.which)
-    2. Windows common install paths
+    1. PyInstaller bundled path (_MEIPASS หรือ directory เดียวกับ exe)
+    2. Project vendor/ffmpeg/ffmpeg.exe (สำหรับโหมด Dev)
+    3. PATH (shutil.which)
+    4. Windows common install paths
     คืน full path ถ้าพบ, None ถ้าไม่พบ
     """
-    # ค้นหาจาก PATH ก่อน
+    # 1. ตรวจสอบกรณีรันผ่าน PyInstaller bundle
+    if getattr(sys, "frozen", False):
+        bundle_dir = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
+        bundled_ffmpeg = bundle_dir / "ffmpeg.exe"
+        if bundled_ffmpeg.is_file():
+            return str(bundled_ffmpeg)
+        exe_dir_ffmpeg = Path(sys.executable).parent / "ffmpeg.exe"
+        if exe_dir_ffmpeg.is_file():
+            return str(exe_dir_ffmpeg)
+
+    # 2. ค้นหาจาก PATH
     found = shutil.which("ffmpeg")
     if found:
         return found
 
-    # Windows specific paths
+    # 3. ตรวจสอบโฟลเดอร์ vendor/ffmpeg ในโปรเจค (สำหรับโหมด Development)
+    project_root = Path(__file__).resolve().parent.parent
+    vendor_ffmpeg = project_root / "vendor" / "ffmpeg" / "ffmpeg.exe"
+    if os.path.isfile(str(vendor_ffmpeg)):
+        return str(vendor_ffmpeg)
+
+    # 4. Windows common install paths
     if sys.platform.startswith("win"):
         for path in _WINDOWS_COMMON_PATHS:
             if os.path.isfile(path):

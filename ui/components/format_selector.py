@@ -42,19 +42,19 @@ class FormatSelector(ctk.CTkFrame):
         # Tab bar
         self._tab_view = ctk.CTkTabview(self, height=220, corner_radius=theme.CORNER)
         self._tab_view.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
-        self._tab_view.add("🎬 Video")
-        self._tab_view.add("🎵 Audio")
+        self._tab_view.add("Video")
+        self._tab_view.add("Audio")
         self.rowconfigure(0, weight=1)
 
         # Scrollable frames inside tabs
         self._video_scroll = ctk.CTkScrollableFrame(
-            self._tab_view.tab("🎬 Video"),
+            self._tab_view.tab("Video"),
             fg_color="transparent",
         )
         self._video_scroll.pack(fill="both", expand=True)
 
         self._audio_scroll = ctk.CTkScrollableFrame(
-            self._tab_view.tab("🎵 Audio"),
+            self._tab_view.tab("Audio"),
             fg_color="transparent",
         )
         self._audio_scroll.pack(fill="both", expand=True)
@@ -62,7 +62,7 @@ class FormatSelector(ctk.CTkFrame):
         # Download button
         self._dl_btn = ctk.CTkButton(
             self,
-            text="⬇️  ดาวน์โหลด",
+            text="ดาวน์โหลด",
             font=(theme.FONT_FAMILY, 14, "bold"),
             height=42,
             fg_color=theme.ACCENT,
@@ -89,7 +89,7 @@ class FormatSelector(ctk.CTkFrame):
         self._formats = []
         self._selected = None
         self._radio_var.set("")
-        self._dl_btn.configure(state="disabled", text="⬇️  ดาวน์โหลด")
+        self._dl_btn.configure(state="disabled", text="ดาวน์โหลด")
         self._clear_frame(self._video_scroll)
         self._clear_frame(self._audio_scroll)
 

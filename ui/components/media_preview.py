@@ -107,12 +107,12 @@ class MediaPreview(ctk.CTkFrame):
         duration_str = fmt_duration(media.duration)
         info_parts = []
         if media.uploader and media.uploader != "—":
-            info_parts.append(f"📺 {media.uploader}")
+            info_parts.append(f"ช่อง: {media.uploader}")
         if duration_str != "—":
-            info_parts.append(f"⏱ {duration_str}")
+            info_parts.append(f"ความยาว: {duration_str}")
         if media.is_playlist and media.playlist_count:
-            info_parts.append(f"📋 {media.playlist_count} รายการ")
-        self._info_label.configure(text="   ".join(info_parts) if info_parts else "")
+            info_parts.append(f"เพลย์ลิสต์: {media.playlist_count} รายการ")
+        self._info_label.configure(text="  •  ".join(info_parts) if info_parts else "")
 
         # Platform badge
         color = theme.platform_color(media.extractor)

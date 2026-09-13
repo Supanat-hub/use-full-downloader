@@ -27,7 +27,7 @@ class SettingsPanel(ctk.CTkToplevel):
         on_save: Callable[[Path, str | None], None] | None = None,
     ):
         super().__init__(master)
-        self.title("⚙️  ตั้งค่า")
+        self.title("ตั้งค่า")
         self.geometry("440x320")
         self.resizable(False, False)
         self.grab_set()  # modal
@@ -45,12 +45,12 @@ class SettingsPanel(ctk.CTkToplevel):
         pad = {"padx": 16, "pady": 8}
 
         # Title
-        ctk.CTkLabel(self, text="⚙️  ตั้งค่า", font=theme.FONT_TITLE).grid(
+        ctk.CTkLabel(self, text="ตั้งค่า", font=theme.FONT_TITLE).grid(
             row=0, column=0, sticky="w", **pad
         )
 
         # Output folder
-        ctk.CTkLabel(self, text="📁  โฟลเดอร์บันทึกไฟล์", font=theme.FONT_BODY, anchor="w").grid(
+        ctk.CTkLabel(self, text="โฟลเดอร์บันทึกไฟล์", font=theme.FONT_BODY, anchor="w").grid(
             row=1, column=0, sticky="w", padx=16
         )
         folder_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -71,7 +71,7 @@ class SettingsPanel(ctk.CTkToplevel):
         ).grid(row=0, column=1)
 
         # ffmpeg path
-        ctk.CTkLabel(self, text="🔧  ffmpeg path (optional)", font=theme.FONT_BODY, anchor="w").grid(
+        ctk.CTkLabel(self, text="ที่อยู่ไฟล์ ffmpeg (ระบุหรือไม่ก็ได้)", font=theme.FONT_BODY, anchor="w").grid(
             row=3, column=0, sticky="w", padx=16
         )
         ffmpeg_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -93,7 +93,7 @@ class SettingsPanel(ctk.CTkToplevel):
         ).grid(row=0, column=1)
 
         # Appearance mode
-        ctk.CTkLabel(self, text="🎨  ธีม", font=theme.FONT_BODY, anchor="w").grid(
+        ctk.CTkLabel(self, text="ธีมการแสดงผล", font=theme.FONT_BODY, anchor="w").grid(
             row=5, column=0, sticky="w", padx=16
         )
         self._theme_seg = ctk.CTkSegmentedButton(
@@ -107,7 +107,7 @@ class SettingsPanel(ctk.CTkToplevel):
         # Save button
         ctk.CTkButton(
             self,
-            text="💾  บันทึก",
+            text="บันทึก",
             height=38,
             font=theme.FONT_BODY,
             fg_color=theme.ACCENT,

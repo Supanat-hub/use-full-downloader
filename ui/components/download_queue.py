@@ -116,11 +116,11 @@ class JobCard(ctk.CTkFrame):
     def _status_text(self) -> str:
         status_map = {
             JobStatus.PENDING:   "รอคิว",
-            JobStatus.RUNNING:   "กำลังโหลด",
-            JobStatus.MERGING:   "รวมไฟล์…",
-            JobStatus.DONE:      "✅ เสร็จ",
-            JobStatus.CANCELLED: "ยกเลิก",
-            JobStatus.ERROR:     "❌ ผิดพลาด",
+            JobStatus.RUNNING:   "กำลังดาวน์โหลด",
+            JobStatus.MERGING:   "กำลังรวมไฟล์…",
+            JobStatus.DONE:      "เสร็จสิ้น",
+            JobStatus.CANCELLED: "ยกเลิกแล้ว",
+            JobStatus.ERROR:     "ล้มเหลว",
         }
         return status_map.get(self._job.status, "—")
 
@@ -169,7 +169,7 @@ class DownloadQueuePanel(ctk.CTkFrame):
 
         header = ctk.CTkLabel(
             self,
-            text="📥  คิวดาวน์โหลด",
+            text="รายการดาวน์โหลด",
             font=theme.FONT_TITLE,
             anchor="w",
         )

@@ -183,8 +183,8 @@ class DownloadQueue:
         if is_audio:
             fmt_str = fmt_id
         elif is_video_only and self._ffmpeg_path:
-            # video-only stream → ต้อง merge กับ audio
-            fmt_str = f"{fmt_id}+bestaudio[ext=m4a]/best[ext=mp4]/{fmt_id}"
+            # รวม video ความละเอียดที่เลือก + เสียงคุณภาพดีที่สุด (ffmpeg รวมไฟล์ให้อัตโนมัติ)
+            fmt_str = f"{fmt_id}+bestaudio/best"
         else:
             fmt_str = fmt_id  # muxed stream
 
@@ -213,9 +213,9 @@ class DownloadQueue:
                 return
             msg = str(e)
             if "No space left" in msg or "Errno 28" in msg:
-                self._fail(job, "⚠️ พื้นที่เก็บข้อมูลไม่พอ")
+                self._fail(job, "พื้นที่เก็บข้อมูลไม่เพียงพอ")
             else:
-                self._fail(job, f"❌ {msg[:160]}")
+                self._fail(job, f"{msg[:160]}")
             return
 
         if job.status not in (JobStatus.DONE, JobStatus.ERROR, JobStatus.CANCELLED):
@@ -227,7 +227,7 @@ class DownloadQueue:
                 if job.on_done:
                     job.on_done(job)
             else:
-                self._fail(job, "❌ ไม่พบไฟล์ผลลัพธ์")
+                self._fail(job, "ไม่พบไฟล์ผลลัพธ์")
 
     def _make_progress_hook(self, job: DownloadJob) -> Callable[[dict], None]:
         def hook(d: dict) -> None:

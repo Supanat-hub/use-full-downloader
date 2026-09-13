@@ -29,13 +29,13 @@ def main() -> None:
     try:
         import customtkinter  # noqa: F401
     except ImportError:
-        print("❌  ขาด customtkinter — รัน: pip install -r requirements.txt", file=sys.stderr)
+        print("[Error] ขาด customtkinter — รัน: pip install -r requirements.txt", file=sys.stderr)
         sys.exit(1)
 
     try:
         import yt_dlp  # noqa: F401
     except ImportError:
-        print("❌  ขาด yt-dlp — รัน: pip install -r requirements.txt", file=sys.stderr)
+        print("[Error] ขาด yt-dlp — รัน: pip install -r requirements.txt", file=sys.stderr)
         sys.exit(1)
 
     from ui.app import App

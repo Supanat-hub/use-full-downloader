@@ -104,9 +104,9 @@ def parse_formats(info: dict[str, Any]) -> list[FormatOption]:
             )
 
         if has_video and not has_audio and height:
-            # video-only stream
+            # video stream (จะถูกรวมกับ best audio โดย ffmpeg)
             key = (height, ext)
-            opt = _make_opt(f"{ext.upper()} – {height}p (video only)", False)
+            opt = _make_opt(f"{ext.upper()} – {height}p", False)
             existing = best_video.get(key)
             if not existing or opt.sort_key > existing.sort_key:
                 best_video[key] = opt
@@ -182,17 +182,17 @@ class Fetcher:
         except Exception as e:
             msg = str(e)
             if "Unsupported URL" in msg:
-                on_error("❌ URL นี้ไม่รองรับ หรือเว็บไซต์นี้ยังไม่รองรับ")
+                on_error("URL นี้ไม่รองรับ หรือเว็บไซต์นี้ยังไม่รองรับ")
             elif "Sign in" in msg or "login" in msg.lower():
-                on_error("🔒 เนื้อหานี้ต้องล็อกอิน กรุณาใส่ cookies")
+                on_error("เนื้อหานี้ต้องเข้าสู่ระบบ (Sign in)")
             elif "429" in msg:
-                on_error("⏳ ถูก rate-limit กรุณารอสักครู่แล้วลองใหม่")
+                on_error("ถูกจำกัดคำขอ (Rate-limit) กรุณารอสักครู่แล้วลองใหม่")
             else:
-                on_error(f"❌ เกิดข้อผิดพลาด: {msg[:120]}")
+                on_error(f"เกิดข้อผิดพลาด: {msg[:120]}")
             return
 
         if not info:
-            on_error("❌ ไม่สามารถดึงข้อมูลได้")
+            on_error("ไม่สามารถดึงข้อมูลได้")
             return
 
         # Playlist
