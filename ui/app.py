@@ -26,18 +26,18 @@ class App(ctk.CTk):
 
     Layout:
     ┌─────────────────────────────────────────────┐
-    │  [🔗 URL bar]                  [⚙️ Settings]  │
+    │  [URL bar: Input + Paste + Clear]   [⚙]     │
     ├───────────────────┬─────────────────────────┤
     │  MediaPreview     │  FormatSelector         │
-    │  (thumbnail +     │  (Video/Audio tabs)     │
-    │   title + info)   │                         │
+    │  (thumbnail +     │  (Video/Audio tabs      │
+    │   title + meta)   │   + dynamic download)   │
     ├───────────────────┴─────────────────────────┤
-    │  DownloadQueuePanel (scrollable history)    │
+    │  DownloadQueuePanel (with clear finished)   │
     └─────────────────────────────────────────────┘
     """
 
-    MIN_W = 920
-    MIN_H = 620
+    MIN_W = 980
+    MIN_H = 680
 
     def __init__(self, initial_url: str | None = None):
         super().__init__()
@@ -67,11 +67,13 @@ class App(ctk.CTk):
     # ------------------------------------------------------------------
 
     def _build_ui(self) -> None:
+        self.configure(fg_color=theme.BG_MAIN)
         self.columnconfigure(0, weight=1)
         self.rowconfigure(1, weight=0)
         self.rowconfigure(2, weight=1)
+        self.rowconfigure(3, weight=1)
 
-        # ── Top bar: URL + Settings button ──────────────────────────
+        # ── Row 0: Top bar (URL bar + Settings) ─────────────────────
         top_bar = ctk.CTkFrame(self, fg_color="transparent")
         top_bar.grid(row=0, column=0, sticky="ew", padx=theme.PAD, pady=(theme.PAD, 4))
         top_bar.columnconfigure(0, weight=1)
@@ -82,18 +84,18 @@ class App(ctk.CTk):
         settings_btn = ctk.CTkButton(
             top_bar,
             text="⚙",
-            width=42,
-            height=38,
-            font=(theme.FONT_FAMILY, 16),
-            fg_color=("gray80", "gray30"),
-            hover_color=("gray70", "gray40"),
-            text_color=("gray20", "gray90"),
+            width=44,
+            height=42,
+            font=(theme.FONT_FAMILY, 17),
+            fg_color=("gray85", "gray25"),
+            hover_color=("gray75", "gray35"),
+            text_color=theme.TEXT_PRIMARY,
             corner_radius=theme.CORNER,
             command=self._open_settings,
         )
         settings_btn.grid(row=0, column=1)
 
-        # Status bar under URL
+        # ── Row 1: Status indicator under URL bar ───────────────────
         self._status_lbl = ctk.CTkLabel(
             self,
             text="",
@@ -101,9 +103,9 @@ class App(ctk.CTk):
             text_color=theme.TEXT_SECONDARY,
             anchor="w",
         )
-        self._status_lbl.grid(row=1, column=0, sticky="w", padx=theme.PAD + 4)
+        self._status_lbl.grid(row=1, column=0, sticky="w", padx=theme.PAD + 4, pady=(0, 4))
 
-        # ── Middle: preview + format selector ───────────────────────
+        # ── Row 2: Middle (Media preview + Format selector) ─────────
         mid = ctk.CTkFrame(self, fg_color="transparent")
         mid.grid(row=2, column=0, sticky="nsew", padx=theme.PAD, pady=4)
         mid.columnconfigure(0, weight=0)
@@ -111,20 +113,22 @@ class App(ctk.CTk):
         mid.rowconfigure(0, weight=1)
 
         self._preview = MediaPreview(mid)
-        self._preview.grid(row=0, column=0, sticky="ns", padx=(0, 6))
+        self._preview.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
 
         self._format_sel = FormatSelector(mid, on_download=self._on_download_requested)
         self._format_sel.grid(row=0, column=1, sticky="nsew")
 
-        # ── Bottom: download queue ───────────────────────────────────
+        # ── Row 3: Bottom (Download queue with clear button) ─────────
         self._dl_queue_panel = DownloadQueuePanel(
             self,
             on_cancel_job=self._queue.cancel_job,
+            on_clear_finished=self._queue.clear_finished,
         )
-        self._dl_queue_panel.grid(row=3, column=0, sticky="nsew", padx=theme.PAD, pady=(4, theme.PAD))
-        self.rowconfigure(3, weight=1)
+        self._dl_queue_panel.grid(
+            row=3, column=0, sticky="nsew", padx=theme.PAD, pady=(6, theme.PAD)
+        )
 
-        # ffmpeg warning
+        # ffmpeg warning if not detected
         if not self._queue.ffmpeg_available:
             self._set_status(
                 "[!] ไม่พบ ffmpeg — สามารถระบุตำแหน่งไฟล์ ffmpeg ได้ในเมนูตั้งค่า",
@@ -145,7 +149,7 @@ class App(ctk.CTk):
         self._preview.show_loading()
         self._format_sel.clear()
         self._url_bar.set_state(False)
-        self._set_status("กำลังดึงข้อมูล...")
+        self._set_status("กำลังดึงข้อมูลสื่อ...")
 
         self._fetcher.fetch(
             url,
@@ -168,7 +172,6 @@ class App(ctk.CTk):
             self._set_status(
                 f"Playlist: {media.playlist_count or '?'} รายการ — กดดาวน์โหลดเพื่อเริ่มโหลดทั้งชุด"
             )
-            # สร้าง FormatOption dummy สำหรับ playlist (ใช้ best quality)
             from core.fetcher import FormatOption
             dummy = FormatOption(
                 format_id="bestvideo+bestaudio/best",
@@ -212,7 +215,6 @@ class App(ctk.CTk):
         for url in urls:
             title = self._current_media.title
             if self._current_media.is_playlist:
-                # หา title ของแต่ละ entry
                 for entry in self._current_media.entries:
                     if entry.webpage_url == url:
                         title = entry.title
@@ -274,4 +276,3 @@ class App(ctk.CTk):
         else:
             kw["text_color"] = theme.TEXT_SECONDARY
         self._status_lbl.configure(**kw)
-

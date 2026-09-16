@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -133,4 +134,51 @@ def get_default_download_dir() -> Path:
     downloads = home / "Downloads"
     downloads.mkdir(parents=True, exist_ok=True)
     return downloads
+
+
+# ---------------------------------------------------------------------------
+# File & Folder Launchers
+# ---------------------------------------------------------------------------
+
+def open_file(path: Path | str) -> bool:
+    """เปิดไฟล์ด้วยโปรแกรมเริ่มต้นของระบบ"""
+    try:
+        p = Path(path).resolve()
+        if not p.is_file():
+            return False
+        if sys.platform.startswith("win"):
+            os.startfile(str(p))
+        elif sys.platform == "darwin":
+            subprocess.run(["open", str(p)], check=False)
+        else:
+            subprocess.run(["xdg-open", str(p)], check=False)
+        return True
+    except Exception:
+        return False
+
+
+def open_folder(path: Path | str) -> bool:
+    """เปิดโฟลเดอร์ใน File Explorer พร้อมไฮไลต์ไฟล์ (ถ้ามีไฟล์)"""
+    try:
+        p = Path(path).resolve()
+        if sys.platform.startswith("win"):
+            if p.is_file():
+                # ไฮไลต์ไฟล์ใน Windows Explorer
+                subprocess.Popen(f'explorer /select,"{p}"')
+            elif p.is_dir():
+                os.startfile(str(p))
+            else:
+                return False
+        elif sys.platform == "darwin":
+            if p.is_file():
+                subprocess.run(["open", "-R", str(p)], check=False)
+            elif p.is_dir():
+                subprocess.run(["open", str(p)], check=False)
+        else:
+            folder = p.parent if p.is_file() else p
+            subprocess.run(["xdg-open", str(folder)], check=False)
+        return True
+    except Exception:
+        return False
+
 

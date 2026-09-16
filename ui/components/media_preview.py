@@ -34,7 +34,14 @@ class MediaPreview(ctk.CTkFrame):
     """
 
     def __init__(self, master, **kwargs):
-        super().__init__(master, corner_radius=theme.CORNER, **kwargs)
+        super().__init__(
+            master,
+            corner_radius=theme.CORNER,
+            fg_color=theme.CARD_BG,
+            border_width=1,
+            border_color=theme.BORDER_COL,
+            **kwargs,
+        )
         self._thumb_photo = None
         self._default_photo = None
         self._fetch_thread: threading.Thread | None = None
@@ -46,62 +53,73 @@ class MediaPreview(ctk.CTkFrame):
     def _build(self) -> None:
         self.columnconfigure(0, weight=1)
 
-        # Thumbnail
+        # Thumbnail with container
         self._thumb_label = ctk.CTkLabel(self, text="", anchor="center")
-        self._thumb_label.grid(row=0, column=0, pady=(12, 6), padx=12)
+        self._thumb_label.grid(row=0, column=0, pady=(14, 10), padx=14)
+
+        # Meta & badge container
+        meta_row = ctk.CTkFrame(self, fg_color="transparent")
+        meta_row.grid(row=1, column=0, padx=14, pady=(0, 6), sticky="ew")
+        meta_row.columnconfigure(1, weight=1)
 
         # Platform badge
         self._badge_label = ctk.CTkLabel(
-            self, text="",
+            meta_row,
+            text="",
             font=theme.FONT_TINY,
-            width=90, height=18,
             corner_radius=6,
             fg_color="transparent",
+            height=22,
         )
-        self._badge_label.grid(row=1, column=0, padx=12, sticky="w")
+        self._badge_label.grid(row=0, column=0, sticky="w")
 
         # Title
         self._title_label = ctk.CTkLabel(
-            self, text="",
+            self,
+            text="รอการใส่ลิงก์เพื่อดึงข้อมูล",
             font=theme.FONT_TITLE,
             wraplength=theme.THUMB_W,
-            anchor="w", justify="left",
+            anchor="w",
+            justify="left",
+            text_color=theme.TEXT_SECONDARY,
         )
-        self._title_label.grid(row=2, column=0, padx=12, sticky="ew")
+        self._title_label.grid(row=2, column=0, padx=14, pady=(0, 4), sticky="ew")
 
         # Info (uploader + duration)
         self._info_label = ctk.CTkLabel(
-            self, text="",
+            self,
+            text="",
             font=theme.FONT_SMALL,
-            text_color=theme.TEXT_SECONDARY,
+            text_color=theme.TEXT_MUTED,
             wraplength=theme.THUMB_W,
-            anchor="w", justify="left",
+            anchor="w",
+            justify="left",
         )
-        self._info_label.grid(row=3, column=0, padx=12, pady=(2, 12), sticky="ew")
+        self._info_label.grid(row=3, column=0, padx=14, pady=(0, 14), sticky="ew")
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
 
     def show_loading(self) -> None:
-        self._title_label.configure(text="กำลังดึงข้อมูล…")
-        self._info_label.configure(text="")
+        self._title_label.configure(text="กำลังดึงข้อมูลสื่อ...", text_color=theme.TEXT_PRIMARY)
+        self._info_label.configure(text="กรุณารอสักครู่")
         self._badge_label.configure(text="", fg_color="transparent")
         self._thumb_label.configure(image=self._default_photo)
 
     def show_error(self, msg: str) -> None:
         self._title_label.configure(text=msg, text_color=theme.ERROR)
-        self._info_label.configure(text="")
+        self._info_label.configure(text="ไม่สามารถดึงข้อมูลจากลิงก์ที่ระบุได้")
         self._badge_label.configure(text="", fg_color="transparent")
         self._thumb_label.configure(image=self._default_photo)
 
     def update_info(self, media: "MediaInfo") -> None:
         """อัพเดท UI ด้วย MediaInfo (ต้องเรียกจาก main thread)"""
-        # Reset text color
-        self._title_label.configure(text_color=("gray10", "gray90"))
-
         # Title
-        self._title_label.configure(text=media.title or "")
+        self._title_label.configure(
+            text=media.title or "(ไม่มีชื่อ)",
+            text_color=theme.TEXT_PRIMARY,
+        )
 
         # Info
         duration_str = fmt_duration(media.duration)
@@ -126,7 +144,10 @@ class MediaPreview(ctk.CTkFrame):
             self._thumb_label.configure(image=self._default_photo)
 
     def clear(self) -> None:
-        self._title_label.configure(text="", text_color=("gray10", "gray90"))
+        self._title_label.configure(
+            text="รอการใส่ลิงก์เพื่อดึงข้อมูล",
+            text_color=theme.TEXT_SECONDARY,
+        )
         self._info_label.configure(text="")
         self._badge_label.configure(text="", fg_color="transparent")
         self._thumb_label.configure(image=self._default_photo)

@@ -11,6 +11,8 @@ from core.utils import (
     fmt_size,
     fmt_duration,
     detect_ffmpeg,
+    open_file,
+    open_folder,
 )
 
 
@@ -158,4 +160,35 @@ class TestDetectFfmpeg:
             result = detect_ffmpeg()
             assert result is not None
             assert "ffmpeg" in result.lower()
+
+
+# ---------------------------------------------------------------------------
+# open_file & open_folder
+# ---------------------------------------------------------------------------
+
+class TestOpenFileAndFolder:
+    def test_open_file_returns_false_if_missing(self, tmp_path):
+        fake_file = tmp_path / "nonexistent.mp4"
+        assert open_file(fake_file) is False
+
+    def test_open_folder_returns_false_if_missing(self, tmp_path):
+        fake_folder = tmp_path / "nonexistent_folder"
+        assert open_folder(fake_folder) is False
+
+    def test_open_file_invokes_launcher(self, tmp_path):
+        real_file = tmp_path / "test.mp4"
+        real_file.write_text("dummy")
+        with patch("os.startfile", create=True) as mock_startfile, \
+             patch("sys.platform", "win32"):
+            assert open_file(real_file) is True
+            mock_startfile.assert_called_once_with(str(real_file.resolve()))
+
+    def test_open_folder_invokes_explorer(self, tmp_path):
+        real_file = tmp_path / "test.mp4"
+        real_file.write_text("dummy")
+        with patch("subprocess.Popen") as mock_popen, \
+             patch("sys.platform", "win32"):
+            assert open_folder(real_file) is True
+            mock_popen.assert_called_once()
+
 

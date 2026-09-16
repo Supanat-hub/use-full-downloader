@@ -39,50 +39,53 @@ class URLBar(ctk.CTkFrame):
     def _build(self) -> None:
         self.columnconfigure(0, weight=1)
 
-        # Label
-        label = ctk.CTkLabel(self, text="URL", font=theme.FONT_BODY, anchor="w")
-        label.grid(row=0, column=0, columnspan=3, sticky="w", padx=4, pady=(0, 4))
+        # Container for entry + buttons
+        bar_box = ctk.CTkFrame(self, fg_color="transparent")
+        bar_box.grid(row=0, column=0, sticky="ew")
+        bar_box.columnconfigure(0, weight=1)
 
         # Entry
         self._entry = ctk.CTkEntry(
-            self,
-            placeholder_text="วาง link วิดีโอที่นี่ (YouTube, TikTok, Twitter, ...)",
+            bar_box,
+            placeholder_text="วางลิงก์วิดีโอที่นี่ (YouTube, TikTok, Facebook, Twitter, ...)",
             font=theme.FONT_BODY,
-            height=38,
+            height=42,
             corner_radius=theme.CORNER,
+            border_width=1,
         )
-        self._entry.grid(row=1, column=0, sticky="ew", padx=(0, 6))
+        self._entry.grid(row=0, column=0, sticky="ew", padx=(0, 8))
         self._entry.bind("<KeyRelease>", self._on_keyrelease)
         self._entry.bind("<<Paste>>", self._on_paste_event)
 
         # Paste button
         self._paste_btn = ctk.CTkButton(
-            self,
-            text="วาง",
-            width=80,
-            height=38,
-            font=theme.FONT_BODY,
+            bar_box,
+            text="วางลิงก์",
+            width=85,
+            height=42,
+            font=theme.FONT_BODY_B,
             fg_color=theme.ACCENT,
             hover_color=theme.ACCENT_HOVER,
+            text_color="white",
             corner_radius=theme.CORNER,
             command=self._paste_from_clipboard,
         )
-        self._paste_btn.grid(row=1, column=1, padx=(0, 4))
+        self._paste_btn.grid(row=0, column=1, padx=(0, 6))
 
         # Clear button
         self._clear_btn = ctk.CTkButton(
-            self,
+            bar_box,
             text="✕",
-            width=36,
-            height=38,
+            width=40,
+            height=42,
             font=theme.FONT_BODY,
-            fg_color=("gray80", "gray30"),
-            hover_color=("gray70", "gray40"),
-            text_color=("gray20", "gray90"),
+            fg_color=("gray85", "gray25"),
+            hover_color=("gray75", "gray35"),
+            text_color=("gray20", "gray85"),
             corner_radius=theme.CORNER,
             command=self._clear,
         )
-        self._clear_btn.grid(row=1, column=2)
+        self._clear_btn.grid(row=0, column=2)
 
     # ------------------------------------------------------------------
     # Public API
@@ -108,7 +111,6 @@ class URLBar(ctk.CTkFrame):
         self._debounce()
 
     def _on_paste_event(self, event=None) -> None:
-        # <<Paste>> fires before entry updates → หน่วงสั้น
         self.after(50, self._debounce)
 
     def _paste_from_clipboard(self) -> None:
@@ -139,4 +141,3 @@ class URLBar(ctk.CTkFrame):
         url = self.get_url()
         if url and self._on_url_changed:
             self._on_url_changed(url)
-
