@@ -1,4 +1,6 @@
 pub mod config;
+pub mod queue;
+pub mod thumbnail;
 pub mod tools;
 pub mod ytdlp;
 
