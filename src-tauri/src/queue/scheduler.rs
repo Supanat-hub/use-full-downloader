@@ -164,11 +164,13 @@ impl Drop for PermitGuard {
 struct JobEntry {
     job: DownloadJob,
     cancel_tx: watch::Sender<bool>,
+    seq: u64,
 }
 
 struct Inner {
     jobs: Mutex<Vec<JobEntry>>,
     handles: Mutex<HashMap<String, JoinHandle<()>>>,
+    emit_gate: Mutex<HashMap<String, u64>>,
     gate: Arc<ConcurrencyGate>,
     emit_fn: EmitFn,
     ytdlp_resolver: RwLock<YtDlpResolver>,
@@ -229,23 +231,47 @@ fn is_cancelled(inner: &Inner, job_id: &str, cancel_rx: &watch::Receiver<bool>) 
         .is_some_and(|e| e.job.status == JobStatus::Cancelled)
 }
 
+fn emit_snapshot(inner: &Inner, seq: u64, job: DownloadJob) {
+    let mut gate = inner.emit_gate.lock().unwrap_or_else(|e| e.into_inner());
+    let last_seq = gate.get(&job.id).copied().unwrap_or(0);
+    if last_seq >= seq {
+        return;
+    }
+    gate.insert(job.id.clone(), seq);
+    (inner.emit_fn)(job);
+}
+
+fn mark_cancelled(entry: &mut JobEntry) -> (u64, DownloadJob) {
+    entry.cancel_tx.send_replace(true);
+    entry.job.status = JobStatus::Cancelled;
+    entry.job.speed = None;
+    entry.job.eta = None;
+    entry.seq += 1;
+    (entry.seq, entry.job.clone())
+}
+
 fn update_job<F>(inner: &Inner, job_id: &str, mutate: F) -> Option<DownloadJob>
 where
     F: FnOnce(&mut DownloadJob) -> bool,
 {
-    let snapshot = {
+    let emitted = {
         let mut jobs = inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let entry = jobs.iter_mut().find(|e| e.job.id == job_id)?;
         if !entry.job.status.is_active() || *entry.cancel_tx.borrow() {
             return None;
         }
         let should_emit = mutate(&mut entry.job);
-        should_emit.then(|| entry.job.clone())
+        if !should_emit {
+            return None;
+        }
+        entry.seq += 1;
+        Some((entry.seq, entry.job.clone()))
     };
-    if let Some(ref job) = snapshot {
-        (inner.emit_fn)(job.clone());
+    if let Some((seq, job)) = emitted {
+        emit_snapshot(inner, seq, job.clone());
+        return Some(job);
     }
-    snapshot
+    None
 }
 
 fn fail_job(inner: &Inner, job_id: &str, kind: ErrorKind, message: String, raw_stderr: String) {
@@ -585,6 +611,7 @@ impl QueueScheduler {
             inner: Arc::new(Inner {
                 jobs: Mutex::new(Vec::new()),
                 handles: Mutex::new(HashMap::new()),
+                emit_gate: Mutex::new(HashMap::new()),
                 gate: Arc::new(ConcurrencyGate::new(max_concurrent)),
                 emit_fn,
                 ytdlp_resolver: RwLock::new(ytdlp_resolver),
@@ -656,16 +683,18 @@ impl QueueScheduler {
         };
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let initial_seq = 1;
         {
             let mut jobs = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
             jobs.push(JobEntry {
                 job: job.clone(),
                 cancel_tx,
+                seq: initial_seq,
             });
         }
 
         // Emit Queued synchronously before spawning the worker so event order is deterministic.
-        (self.inner.emit_fn)(job.clone());
+        emit_snapshot(&self.inner, initial_seq, job.clone());
 
         let inner = Arc::clone(&self.inner);
         let task_id = id.clone();
@@ -680,7 +709,7 @@ impl QueueScheduler {
     }
 
     pub fn cancel_job(&self, job_id: &str) -> bool {
-        let snapshot = {
+        let (seq, snapshot) = {
             let mut jobs = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
             let Some(entry) = jobs.iter_mut().find(|e| e.job.id == job_id) else {
                 return false;
@@ -688,14 +717,10 @@ impl QueueScheduler {
             if !entry.job.status.is_active() {
                 return false;
             }
-            entry.cancel_tx.send_replace(true);
-            entry.job.status = JobStatus::Cancelled;
-            entry.job.speed = None;
-            entry.job.eta = None;
-            entry.job.clone()
+            mark_cancelled(entry)
         };
 
-        (self.inner.emit_fn)(snapshot);
+        emit_snapshot(&self.inner, seq, snapshot);
         true
     }
 
@@ -705,18 +730,14 @@ impl QueueScheduler {
             let mut snapshots = Vec::new();
             for entry in jobs.iter_mut() {
                 if entry.job.status.is_active() {
-                    entry.cancel_tx.send_replace(true);
-                    entry.job.status = JobStatus::Cancelled;
-                    entry.job.speed = None;
-                    entry.job.eta = None;
-                    snapshots.push(entry.job.clone());
+                    snapshots.push(mark_cancelled(entry));
                 }
             }
             snapshots
         };
 
-        for snapshot in cancelled_snapshots {
-            (self.inner.emit_fn)(snapshot);
+        for (seq, snapshot) in cancelled_snapshots {
+            emit_snapshot(&self.inner, seq, snapshot);
         }
 
         let handles: Vec<JoinHandle<()>> = {
@@ -742,6 +763,12 @@ impl QueueScheduler {
 
         self.inner
             .handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|id, _| active_ids.contains(id));
+
+        self.inner
+            .emit_gate
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|id, _| active_ids.contains(id));
@@ -1173,5 +1200,73 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn emit_snapshot_drops_stale_sequence_after_terminal() {
+        let events: Arc<Mutex<Vec<DownloadJob>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_clone = Arc::clone(&events);
+        let scheduler_ref: Arc<std::sync::OnceLock<Arc<QueueScheduler>>> =
+            Arc::new(std::sync::OnceLock::new());
+        let scheduler_ref_clone = Arc::clone(&scheduler_ref);
+        let emit: EmitFn = Arc::new(move |job| {
+            // Verify emit_fn can query scheduler state without deadlocking against emit_gate.
+            if let Some(s) = scheduler_ref_clone.get() {
+                let _ = s.list_jobs();
+                let _ = s.has_active_jobs();
+            }
+            events_clone.lock().unwrap().push(job);
+        });
+        let factory: CommandFactory =
+            Arc::new(|_path: &Path, _args: &[String]| shell_command(progress_then_sleep_script()));
+
+        let scheduler = Arc::new(QueueScheduler::new_for_test(
+            1,
+            emit,
+            fake_resolver(),
+            factory,
+        ));
+        let _ = scheduler_ref.set(Arc::clone(&scheduler));
+
+        let job = scheduler.enqueue(
+            "Race".to_string(),
+            "MP4".to_string(),
+            sample_request("https://example.com/race"),
+        );
+
+        let entered_downloading = wait_until(Duration::from_secs(5), || {
+            scheduler
+                .list_jobs()
+                .iter()
+                .any(|j| j.id == job.id && j.status == JobStatus::Downloading)
+        })
+        .await;
+        assert!(entered_downloading, "job should reach Downloading status");
+
+        let stale_seq = {
+            let jobs = scheduler.inner.jobs.lock().unwrap();
+            jobs.iter().find(|e| e.job.id == job.id).unwrap().seq
+        };
+        let mut stale_downloading = job.clone();
+        stale_downloading.status = JobStatus::Downloading;
+        stale_downloading.downloaded = 123;
+
+        assert!(scheduler.cancel_job(&job.id));
+
+        // Simulate a preempted worker attempting to emit the pre-cancel Downloading snapshot.
+        emit_snapshot(&scheduler.inner, stale_seq, stale_downloading);
+
+        let recorded = events.lock().unwrap().clone();
+        let cancel_idx = recorded
+            .iter()
+            .position(|e| e.id == job.id && e.status == JobStatus::Cancelled)
+            .expect("Cancelled event must be emitted");
+        assert_eq!(
+            recorded.len(),
+            cancel_idx + 1,
+            "stale snapshot with seq <= cancel seq must be dropped after Cancelled"
+        );
+
+        scheduler.cancel_all_and_wait().await;
     }
 }
