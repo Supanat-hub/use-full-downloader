@@ -453,6 +453,7 @@ export const appState = {
   },
 
   async retryWithYtDlpUpdate(jobId: string): Promise<void> {
+    toolBusy = { ...toolBusy, yt_dlp: true };
     try {
       notice = {
         kind: "info",
@@ -465,6 +466,8 @@ export const appState = {
         kind: "error",
         message: `อัปเดตและลองใหม่ไม่สำเร็จ: ${toErrorMessage(err)}`,
       };
+    } finally {
+      toolBusy = { ...toolBusy, yt_dlp: false };
     }
   },
 
@@ -490,7 +493,7 @@ export const appState = {
     }
   },
 
-  async checkToolUpdates(force = false): Promise<CheckResult[]> {
+  async checkToolUpdates(force = false): Promise<CheckResult[] | null> {
     try {
       const results = await ipc.checkToolUpdates(force);
       toolUpdates = results;
@@ -500,7 +503,7 @@ export const appState = {
         kind: "error",
         message: `ตรวจสอบอัปเดตเครื่องมือไม่สำเร็จ: ${toErrorMessage(err)}`,
       };
-      return [];
+      return null;
     }
   },
 
@@ -575,13 +578,19 @@ export const appState = {
     }
   },
 
-  async checkAppUpdate(): Promise<AppUpdateInfo | null> {
+  async checkAppUpdate(): Promise<
+    { ok: true; update: AppUpdateInfo | null } | { ok: false }
+  > {
     try {
       const info = await ipc.checkAppUpdate();
       appUpdate = info;
-      return info;
-    } catch {
-      return null;
+      return { ok: true, update: info };
+    } catch (err) {
+      notice = {
+        kind: "error",
+        message: `ตรวจสอบอัปเดตแอปไม่สำเร็จ: ${toErrorMessage(err)}`,
+      };
+      return { ok: false };
     }
   },
 

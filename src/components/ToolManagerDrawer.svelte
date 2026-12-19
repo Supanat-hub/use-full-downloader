@@ -207,6 +207,9 @@
     checkingUpdates = true;
     try {
       const results = await appState.checkToolUpdates(true);
+      if (results === null) {
+        return;
+      }
       await appState.refreshTools();
       const count = results.filter((item) => item.status === "update_available").length;
       appState.setNotice({
@@ -309,11 +312,14 @@
     }
     checkingAppUpdate = true;
     try {
-      const info = await appState.checkAppUpdate();
+      const result = await appState.checkAppUpdate();
+      if (!result.ok) {
+        return;
+      }
       appState.setNotice({
-        kind: info ? "info" : "ok",
-        message: info
-          ? `พบเวอร์ชันใหม่ของแอป: v${info.version}`
+        kind: result.update ? "info" : "ok",
+        message: result.update
+          ? `พบเวอร์ชันใหม่ของแอป: v${result.update.version}`
           : "แอปเป็นเวอร์ชันล่าสุดแล้ว (หรือยังไม่ได้เปิดใช้งานตัวอัปเดต)",
       });
     } finally {
