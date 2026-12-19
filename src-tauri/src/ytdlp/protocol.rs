@@ -93,6 +93,54 @@ fn push_cookie_args(
     }
 }
 
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn sanitize_playlist_folder(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| {
+            !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return None;
+    }
+    let safe = if is_windows_reserved_name(trimmed) {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    Some(safe.replace('%', "%%"))
+}
+
 /// Builds argv for metadata inspection (`yt-dlp --dump-single-json`).
 pub fn build_fetch_args(
     url: &str,
@@ -105,6 +153,8 @@ pub fn build_fetch_args(
 ) -> Vec<String> {
     let mut args = vec![
         "--dump-single-json".to_string(),
+        "--flat-playlist".to_string(),
+        "--no-playlist-reverse".to_string(),
         "--skip-download".to_string(),
         "--no-warnings".to_string(),
         "--no-progress".to_string(),
@@ -112,10 +162,7 @@ pub fn build_fetch_args(
         "utf-8".to_string(),
     ];
 
-    if include_playlist {
-        args.push("--flat-playlist".to_string());
-        args.push("--yes-playlist".to_string());
-    } else {
+    if !include_playlist {
         args.push("--no-playlist".to_string());
     }
 
@@ -132,7 +179,10 @@ pub fn build_fetch_args(
 pub fn build_download_args(req: &DownloadRequest) -> Vec<String> {
     let mut args = vec![
         "--newline".to_string(),
+        "--progress".to_string(),
+        "--no-simulate".to_string(),
         "--no-warnings".to_string(),
+        "--no-colors".to_string(),
         "--encoding".to_string(),
         "utf-8".to_string(),
         "--progress-template".to_string(),
@@ -141,23 +191,26 @@ pub fn build_download_args(req: &DownloadRequest) -> Vec<String> {
         PP_TEMPLATE.to_string(),
         "--print".to_string(),
         FILE_PRINT_TEMPLATE.to_string(),
+        "--no-playlist".to_string(),
         "-P".to_string(),
         req.output_dir.to_string_lossy().into_owned(),
     ];
 
-    let output_template = if req.is_playlist_item
-        && !req.filename_template.starts_with(PLAYLIST_PREFIX)
-    {
-        format!("{PLAYLIST_PREFIX}{}", req.filename_template)
+    let output_template = if req.is_playlist_item {
+        let base_template = req
+            .filename_template
+            .strip_prefix(PLAYLIST_PREFIX)
+            .unwrap_or(&req.filename_template);
+        if let Some(folder) = req.playlist_title.as_deref().and_then(sanitize_playlist_folder) {
+            format!("{folder}/{base_template}")
+        } else {
+            format!("{PLAYLIST_PREFIX}{base_template}")
+        }
     } else {
         req.filename_template.clone()
     };
     args.push("-o".to_string());
     args.push(output_template);
-
-    if !req.is_playlist_item {
-        args.push("--no-playlist".to_string());
-    }
 
     let container_override = req
         .container_override
@@ -241,7 +294,8 @@ pub fn build_download_args(req: &DownloadRequest) -> Vec<String> {
     push_js_runtime_args(&mut args, req.js_runtime.as_ref(), req.disable_js_runtime_flag);
     push_cookie_args(&mut args, req.cookies_browser.clone(), req.cookies_file.as_deref());
 
-    args.extend(req.custom_args.iter().cloned());
+    // Filter bare "--" so user custom args cannot break the URL end-of-options separator.
+    args.extend(req.custom_args.iter().filter(|a| a.as_str() != "--").cloned());
 
     args.push("--".to_string());
     args.push(req.url.clone());
@@ -454,12 +508,16 @@ mod tests {
         ));
 
         let single_args = build_fetch_args(url, false, None, None, false, None, None);
+        assert!(single_args.iter().any(|a| a == "--flat-playlist"));
+        assert!(single_args.iter().any(|a| a == "--no-playlist-reverse"));
         assert!(single_args.iter().any(|a| a == "--no-playlist"));
         assert!(!single_args.iter().any(|a| a == "--yes-playlist"));
 
         let playlist_args = build_fetch_args(url, true, None, None, false, None, None);
-        assert!(!playlist_args.iter().any(|a| a == "--no-playlist"));
         assert!(playlist_args.iter().any(|a| a == "--flat-playlist"));
+        assert!(playlist_args.iter().any(|a| a == "--no-playlist-reverse"));
+        assert!(!playlist_args.iter().any(|a| a == "--no-playlist"));
+        assert!(!playlist_args.iter().any(|a| a == "--yes-playlist"));
     }
 
     #[test]
@@ -506,6 +564,12 @@ mod tests {
             .position(|a| a == "--merge-output-format")
             .expect("must pass --merge-output-format");
         assert_eq!(args[merge_idx + 1], "mp4");
+
+        // Verify --print does not suppress progress or simulate download.
+        assert!(args.contains(&"--progress".to_string()));
+        assert!(args.contains(&"--no-simulate".to_string()));
+        assert!(args.contains(&"--no-colors".to_string()));
+        assert!(args.contains(&"--no-playlist".to_string()));
 
         // Verify verbatim telemetry templates without outer quotes.
         assert!(args.contains(&"download:UFD_PROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s".to_string()));
@@ -565,13 +629,53 @@ mod tests {
 
     #[test]
     fn download_args_playlist_uses_subfolder_template() {
+        // (a) Explicit playlist title is sanitized and '%' escaped without %(playlist_title)s.
         let mut req = sample_request();
         req.is_playlist_item = true;
-        req.playlist_title = Some("My Playlist".to_string());
+        req.playlist_title = Some("My List: 100% Best".to_string());
         let args = build_download_args(&req);
-
+        assert!(args.contains(&"--no-playlist".to_string()));
         let o_idx = args.iter().position(|a| a == "-o").expect("must pass -o");
-        assert!(args[o_idx + 1].starts_with("%(playlist_title)s/"));
+        assert_eq!(args[o_idx + 1], "My List 100%% Best/%(title)s [%(id)s].%(ext)s");
+        assert!(!args[o_idx + 1].contains("%(playlist_title)s"));
+
+        // (b) Missing playlist title falls back to %(playlist_title)s/.
+        req.playlist_title = None;
+        let fallback_args = build_download_args(&req);
+        assert!(fallback_args.contains(&"--no-playlist".to_string()));
+        let o_idx = fallback_args.iter().position(|a| a == "-o").unwrap();
+        assert!(fallback_args[o_idx + 1].starts_with("%(playlist_title)s/"));
+
+        // Reserved names and all-invalid titles are handled safely.
+        req.playlist_title = Some("CON".to_string());
+        let reserved_args = build_download_args(&req);
+        let o_idx = reserved_args.iter().position(|a| a == "-o").unwrap();
+        assert_eq!(reserved_args[o_idx + 1], "_CON/%(title)s [%(id)s].%(ext)s");
+
+        req.playlist_title = Some("<>:\"/\\|?*..".to_string());
+        let invalid_args = build_download_args(&req);
+        let o_idx = invalid_args.iter().position(|a| a == "-o").unwrap();
+        assert!(invalid_args[o_idx + 1].starts_with("%(playlist_title)s/"));
+    }
+
+    #[test]
+    fn download_args_filters_bare_double_dash_from_custom_args() {
+        let mut req = sample_request();
+        req.custom_args = vec![
+            "--no-mtime".to_string(),
+            "--".to_string(),
+            "--embed-thumbnail".to_string(),
+        ];
+        let args = build_download_args(&req);
+        assert!(args.contains(&"--no-mtime".to_string()));
+        assert!(args.contains(&"--embed-thumbnail".to_string()));
+        let double_dash_positions: Vec<_> = args
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| (a == "--").then_some(i))
+            .collect();
+        assert_eq!(double_dash_positions, vec![args.len() - 2]);
+        assert_eq!(args.last().map(String::as_str), Some(req.url.as_str()));
     }
 
     #[test]

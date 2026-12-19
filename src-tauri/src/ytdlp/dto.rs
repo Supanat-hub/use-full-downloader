@@ -311,5 +311,5 @@ pub struct RawMediaInfo {
     #[serde(deserialize_with = "opt_u32_tolerant")]
     pub playlist_count: Option<u32>,
     pub formats: Option<Vec<RawFormat>>,
-    pub entries: Option<Vec<RawPlaylistEntry>>,
+    pub entries: Option<Vec<Option<RawPlaylistEntry>>>,
 }

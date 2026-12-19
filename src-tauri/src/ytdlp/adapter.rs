@@ -303,6 +303,7 @@ pub fn adapt_media_info(raw_json: &str, requested_url: &str) -> Result<MediaInfo
         .entries
         .unwrap_or_default()
         .into_iter()
+        .flatten()
         .map(adapt_entry)
         .collect();
     let playlist_count = if is_playlist {
@@ -512,5 +513,35 @@ mod tests {
         assert_eq!(f2.tbr, Some(128.5));
         assert_eq!(f2.abr, None);
         assert_eq!(f2.filesize, None);
+    }
+
+    #[test]
+    fn skips_null_playlist_entries() {
+        let raw = r#"{
+            "_type": "playlist",
+            "id": "PLnull",
+            "title": "Playlist With Deleted Items",
+            "entries": [
+                {
+                    "id": "ok1",
+                    "title": "Available Video",
+                    "url": "https://www.youtube.com/watch?v=ok1"
+                },
+                null,
+                {
+                    "id": "ok2",
+                    "title": "Another Video",
+                    "url": "https://www.youtube.com/watch?v=ok2"
+                }
+            ]
+        }"#;
+
+        let info = adapt_media_info(raw, "https://www.youtube.com/playlist?list=PLnull")
+            .expect("playlist with null entries should parse");
+        assert!(info.is_playlist);
+        assert_eq!(info.entries.len(), 2);
+        assert_eq!(info.playlist_count, Some(2));
+        assert_eq!(info.entries[0].id, "ok1");
+        assert_eq!(info.entries[1].id, "ok2");
     }
 }
