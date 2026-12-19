@@ -1,0 +1,959 @@
+use crate::app_updater::{self, AppUpdateInfo};
+use crate::config::{save_config_atomic, AppConfig, CustomToolPaths, DefaultPreset, YtDlpChannel};
+use crate::queue::{DownloadJob, QueueScheduler, YtDlpResolver};
+use crate::thumbnail::ThumbnailCache;
+use crate::tools::manifest::{save_manifest_atomic, ToolRecord, ToolsManifest};
+use crate::tools::resolver::{resolve_js_runtime, resolve_tool, system_path_lookup, ResolvedJsRuntime};
+use crate::tools::updater::{
+    atomic_swap_binary, check_github_release, default_smoke_check, download_to_staging,
+    extract_deno_exe, extract_ffmpeg_pair, parse_sha256sums, release_endpoint, rollback_binary,
+    should_check_now, verify_file_sha256, CheckResult, UpdateProgress,
+};
+use crate::tools::{ToolError, ToolId, ToolSource};
+use crate::ytdlp::{
+    adapt_media_info, build_fetch_args, classify_stderr, DownloadRequest, ErrorKind, MediaInfo,
+};
+use base64::Engine;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Runtime, State};
+use tauri_plugin_opener::OpenerExt;
+use tokio::process::Command;
+
+pub const QUEUE_JOB_UPDATED_EVENT: &str = "queue-job-updated";
+pub const TOOL_UPDATE_PROGRESS_EVENT: &str = "tool-update-progress";
+pub const TOOL_ROLLBACK_NOTICE_EVENT: &str = "tool-rollback-notice";
+
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(80);
+const FETCH_MEDIA_TIMEOUT: Duration = Duration::from_secs(90);
+const CHECKSUM_USER_AGENT: &str = "use-full-downloader/3.0";
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub struct AppState {
+    pub config_path: PathBuf,
+    pub config: Arc<Mutex<AppConfig>>,
+    pub bin_dir: PathBuf,
+    pub manifest: Mutex<ToolsManifest>,
+    pub scheduler: QueueScheduler,
+    pub thumb_cache: ThumbnailCache,
+    pub http_client: reqwest::Client,
+    pub updater_enabled: bool,
+    pub is_quitting: AtomicBool,
+    pub tool_update_lock: tokio::sync::Mutex<()>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct FetchErrorPayload {
+    pub kind: ErrorKind,
+    pub detail: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ToolStatusItem {
+    pub id: ToolId,
+    pub path: Option<PathBuf>,
+    pub source: Option<ToolSource>,
+    pub version: Option<String>,
+    pub channel: Option<String>,
+    pub has_rollback: bool,
+    pub last_checked_at: Option<String>,
+    pub sha256: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ToolSnapshot {
+    pub ytdlp: ToolStatusItem,
+    pub ffmpeg: ToolStatusItem,
+    pub ffprobe: ToolStatusItem,
+    pub deno: ToolStatusItem,
+    pub js_runtime: Option<ResolvedJsRuntime>,
+    pub needs_setup: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct EnqueueItem {
+    pub url: String,
+    pub title: String,
+    pub format_label: String,
+    pub preset: Option<DefaultPreset>,
+    pub format_expr: Option<String>,
+    pub container_override: Option<String>,
+    pub is_playlist_item: bool,
+    pub playlist_title: Option<String>,
+    pub write_subs: bool,
+    pub sub_langs: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ToolRollbackNotice {
+    pub tool_id: ToolId,
+    pub reason: String,
+}
+
+struct StagingDirGuard(PathBuf);
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub fn make_ytdlp_resolver(config: Arc<Mutex<AppConfig>>, bin_dir: PathBuf) -> YtDlpResolver {
+    Arc::new(move || {
+        let custom = config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .custom_paths
+            .clone();
+        resolve_tool(ToolId::YtDlp, &custom, &bin_dir, system_path_lookup).map(|r| r.path)
+    })
+}
+
+fn resolve_ffmpeg_dir(custom: &CustomToolPaths, bin_dir: &Path) -> Option<PathBuf> {
+    resolve_tool(ToolId::Ffmpeg, custom, bin_dir, system_path_lookup)
+        .and_then(|r| r.path.parent().map(Path::to_path_buf))
+}
+
+fn build_tool_status_item(
+    id: ToolId,
+    custom: &CustomToolPaths,
+    bin_dir: &Path,
+    manifest: &ToolsManifest,
+) -> ToolStatusItem {
+    let resolved = resolve_tool(id, custom, bin_dir, system_path_lookup);
+    let record = manifest.tools.get(id.manifest_key());
+    let is_managed = resolved
+        .as_ref()
+        .is_some_and(|r| r.source == ToolSource::Managed);
+
+    ToolStatusItem {
+        id,
+        path: resolved.as_ref().map(|r| r.path.clone()),
+        source: resolved.as_ref().map(|r| r.source),
+        version: is_managed.then(|| record.map(|r| r.version.clone())).flatten(),
+        channel: is_managed.then(|| record.and_then(|r| r.channel.clone())).flatten(),
+        has_rollback: resolved.as_ref().is_some_and(|r| r.has_rollback),
+        last_checked_at: record.and_then(|r| r.last_checked_at.clone()),
+        sha256: is_managed.then(|| record.and_then(|r| r.sha256.clone())).flatten(),
+    }
+}
+
+pub fn build_tool_snapshot(
+    custom: &CustomToolPaths,
+    bin_dir: &Path,
+    manifest: &ToolsManifest,
+) -> ToolSnapshot {
+    let ytdlp = build_tool_status_item(ToolId::YtDlp, custom, bin_dir, manifest);
+    let ffmpeg = build_tool_status_item(ToolId::Ffmpeg, custom, bin_dir, manifest);
+    let ffprobe = build_tool_status_item(ToolId::Ffprobe, custom, bin_dir, manifest);
+    let deno = build_tool_status_item(ToolId::Deno, custom, bin_dir, manifest);
+    let js_runtime = resolve_js_runtime(custom, bin_dir, system_path_lookup);
+    let needs_setup = ytdlp.path.is_none() || ffmpeg.path.is_none();
+
+    ToolSnapshot {
+        ytdlp,
+        ffmpeg,
+        ffprobe,
+        deno,
+        js_runtime,
+        needs_setup,
+    }
+}
+
+fn ensure_tool_mutation_allowed(tool_id: ToolId, has_active_jobs: bool) -> Result<(), String> {
+    if has_active_jobs
+        && matches!(tool_id, ToolId::YtDlp | ToolId::Ffmpeg | ToolId::Ffprobe)
+    {
+        return Err(format!(
+            "Cannot update or roll back {} while downloads are active. Cancel or wait for active downloads to finish.",
+            tool_id.manifest_key()
+        ));
+    }
+    Ok(())
+}
+
+fn parse_checksum_for_asset(content: &str, asset_name: &str) -> Option<String> {
+    if let Some(exact) = parse_sha256sums(content, asset_name) {
+        return Some(exact);
+    }
+
+    // Handle single-asset checksum files (e.g., deno's `.sha256sum`) that contain only a hash.
+    let mut non_empty = content
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'));
+    let line = non_empty.next()?;
+    if non_empty.next().is_some() {
+        return None;
+    }
+    if line.len() == 64 && line.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(line.to_ascii_lowercase());
+    }
+    None
+}
+
+fn detect_image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else {
+        "image/jpeg"
+    }
+}
+
+fn emit_rollback_notice<R: Runtime>(app: &AppHandle<R>, tool_id: ToolId, reason: String) {
+    let _ = app.emit(TOOL_ROLLBACK_NOTICE_EVENT, ToolRollbackNotice { tool_id, reason });
+}
+
+fn snapshot_from_state(state: &AppState) -> ToolSnapshot {
+    let custom = state
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .custom_paths
+        .clone();
+    let manifest = state
+        .manifest
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    build_tool_snapshot(&custom, &state.bin_dir, &manifest)
+}
+
+async fn run_fetch_once(
+    ytdlp_path: &Path,
+    args: &[String],
+) -> Result<(bool, String, String), FetchErrorPayload> {
+    let mut cmd = Command::new(ytdlp_path);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let output = tokio::time::timeout(FETCH_MEDIA_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| FetchErrorPayload {
+            kind: ErrorKind::NetworkError,
+            detail: format!("yt-dlp metadata fetch timed out after {}s", FETCH_MEDIA_TIMEOUT.as_secs()),
+        })?
+        .map_err(|err| FetchErrorPayload {
+            kind: ErrorKind::Unknown,
+            detail: format!("Failed to launch yt-dlp: {err}"),
+        })?;
+
+    Ok((
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    ))
+}
+
+async fn install_or_update_tool_impl<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    tool_id: ToolId,
+    channel_override: Option<YtDlpChannel>,
+) -> Result<ToolSnapshot, String> {
+    let _update_guard = state.tool_update_lock.lock().await;
+    ensure_tool_mutation_allowed(tool_id, state.scheduler.has_active_jobs())?;
+
+    let channel = channel_override.unwrap_or_else(|| {
+        state
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ytdlp_channel
+            .clone()
+    });
+
+    let endpoint = release_endpoint(tool_id, channel.clone());
+    let candidate = match check_github_release(
+        &state.http_client,
+        endpoint,
+        tool_id,
+        channel,
+        None,
+        None,
+    )
+    .await
+    .map_err(|e| e.to_string())?
+    {
+        CheckResult::UpdateAvailable(c) => c,
+        _ => return Err(format!("No downloadable release found for {}", tool_id.manifest_key())),
+    };
+
+    let staging_dir = state
+        .bin_dir
+        .join(".staging")
+        .join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&staging_dir)
+        .map_err(|e| format!("Failed to create staging directory: {e}"))?;
+    let _staging_guard = StagingDirGuard(staging_dir.clone());
+
+    let download_path = staging_dir.join(&candidate.asset_name);
+    let last_emit = Mutex::new(None::<Instant>);
+    let app_for_progress = app.clone();
+    let downloaded = download_to_staging(
+        &state.http_client,
+        &candidate.asset_url,
+        &download_path,
+        tool_id,
+        |progress| {
+            let is_complete = progress.total.is_some_and(|t| progress.downloaded >= t);
+            let now = Instant::now();
+            let should_emit = {
+                let mut last = last_emit.lock().unwrap_or_else(|e| e.into_inner());
+                let emit = is_complete
+                    || last.is_none_or(|prev| now.duration_since(prev) >= PROGRESS_EMIT_INTERVAL);
+                if emit {
+                    *last = Some(now);
+                }
+                emit
+            };
+            if should_emit {
+                let _ = app_for_progress.emit(TOOL_UPDATE_PROGRESS_EVENT, &progress);
+            }
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let _ = app.emit(
+        TOOL_UPDATE_PROGRESS_EVENT,
+        UpdateProgress {
+            tool_id,
+            stage: "verifying".to_string(),
+            downloaded,
+            total: Some(downloaded),
+        },
+    );
+
+    let verified_sha256 = if let Some(checksum_url) = candidate.checksum_url.as_deref() {
+        let resp = state
+            .http_client
+            .get(checksum_url)
+            .header(reqwest::header::USER_AGENT, CHECKSUM_USER_AGENT)
+            .send()
+            .await
+            .map_err(|e| format!("Failed to fetch checksum file: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "Checksum file request returned HTTP {} for {checksum_url}",
+                resp.status()
+            ));
+        }
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| format!("Failed to read checksum file: {e}"))?;
+        let expected = parse_checksum_for_asset(&body, &candidate.asset_name).ok_or_else(|| {
+            format!(
+                "SHA-256 entry for {} not found in checksum file",
+                candidate.asset_name
+            )
+        })?;
+        let path_clone = download_path.clone();
+        let expected_clone = expected.clone();
+        tokio::task::spawn_blocking(move || verify_file_sha256(&path_clone, &expected_clone))
+            .await
+            .map_err(|e| format!("Checksum verification task failed: {e}"))?
+            .map_err(|e| e.to_string())?;
+        Some(expected)
+    } else if let Some(api_digest) = candidate.api_digest_sha256.as_deref() {
+        let path_clone = download_path.clone();
+        let digest_clone = api_digest.to_string();
+        tokio::task::spawn_blocking(move || verify_file_sha256(&path_clone, &digest_clone))
+            .await
+            .map_err(|e| format!("Checksum verification task failed: {e}"))?
+            .map_err(|e| e.to_string())?;
+        Some(api_digest.to_string())
+    } else {
+        if let Some(expected_size) = candidate.asset_size {
+            let actual_size = std::fs::metadata(&download_path)
+                .map_err(|e| format!("Failed to stat downloaded file: {e}"))?
+                .len();
+            if actual_size != expected_size {
+                return Err(format!(
+                    "Downloaded asset size mismatch: expected {expected_size} bytes, got {actual_size} bytes"
+                ));
+            }
+        }
+        None
+    };
+
+    let _ = app.emit(
+        TOOL_UPDATE_PROGRESS_EVENT,
+        UpdateProgress {
+            tool_id,
+            stage: "installing".to_string(),
+            downloaded,
+            total: Some(downloaded),
+        },
+    );
+
+    let bin_dir = state.bin_dir.clone();
+    let staging_dir_clone = staging_dir.clone();
+    let download_path_clone = download_path.clone();
+    let app_for_notice = app.clone();
+
+    let installed_keys: Vec<ToolId> = tokio::task::spawn_blocking(move || -> Result<Vec<ToolId>, String> {
+        match tool_id {
+            ToolId::YtDlp => {
+                atomic_swap_binary(&bin_dir, ToolId::YtDlp.exe_name(), &download_path_clone, default_smoke_check)
+                    .map_err(|e| e.to_string())?;
+                Ok(vec![ToolId::YtDlp])
+            }
+            ToolId::Deno => {
+                let deno_staged = extract_deno_exe(&download_path_clone, &staging_dir_clone)
+                    .map_err(|e| e.to_string())?;
+                atomic_swap_binary(&bin_dir, ToolId::Deno.exe_name(), &deno_staged, default_smoke_check)
+                    .map_err(|e| e.to_string())?;
+                Ok(vec![ToolId::Deno])
+            }
+            ToolId::Ffmpeg | ToolId::Ffprobe => {
+                let (ffmpeg_staged, ffprobe_staged) =
+                    extract_ffmpeg_pair(&download_path_clone, &staging_dir_clone)
+                        .map_err(|e| e.to_string())?;
+                // Smoke-check both binaries before mutating either live file.
+                default_smoke_check(&ffmpeg_staged).map_err(|e| e.to_string())?;
+                default_smoke_check(&ffprobe_staged).map_err(|e| e.to_string())?;
+
+                let ffmpeg_had_prev = bin_dir.join(ToolId::Ffmpeg.exe_name()).is_file();
+                atomic_swap_binary(&bin_dir, ToolId::Ffmpeg.exe_name(), &ffmpeg_staged, |_| {
+                    Ok(String::new())
+                })
+                .map_err(|e| e.to_string())?;
+
+                if let Err(err) = atomic_swap_binary(
+                    &bin_dir,
+                    ToolId::Ffprobe.exe_name(),
+                    &ffprobe_staged,
+                    |_| Ok(String::new()),
+                ) {
+                    if ffmpeg_had_prev {
+                        let _ = rollback_binary(&bin_dir, ToolId::Ffmpeg.exe_name());
+                        emit_rollback_notice(
+                            &app_for_notice,
+                            ToolId::Ffmpeg,
+                            format!("Rolled back ffmpeg after ffprobe swap failed: {err}"),
+                        );
+                    } else {
+                        let _ = std::fs::remove_file(bin_dir.join(ToolId::Ffmpeg.exe_name()));
+                    }
+                    return Err(err.to_string());
+                }
+
+                Ok(vec![ToolId::Ffmpeg, ToolId::Ffprobe])
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("Tool installation task failed: {e}"))??;
+
+    // Persist manifest ONLY after atomic binary swap succeeds.
+    let now = Utc::now().to_rfc3339();
+    {
+        let mut manifest = state.manifest.lock().unwrap_or_else(|e| e.into_inner());
+        for installed_id in installed_keys {
+            manifest.tools.insert(
+                installed_id.manifest_key().to_string(),
+                ToolRecord {
+                    version: candidate.version.clone(),
+                    channel: candidate.channel.clone(),
+                    sha256: verified_sha256.clone(),
+                    source_url: candidate.asset_url.clone(),
+                    etag: candidate.etag.clone(),
+                    last_checked_at: Some(now.clone()),
+                    installed_at: Some(now.clone()),
+                },
+            );
+        }
+        save_manifest_atomic(&state.bin_dir, &manifest).map_err(|e| e.to_string())?;
+    }
+
+    let _ = app.emit(
+        TOOL_UPDATE_PROGRESS_EVENT,
+        UpdateProgress {
+            tool_id,
+            stage: "done".to_string(),
+            downloaded,
+            total: Some(downloaded),
+        },
+    );
+
+    Ok(snapshot_from_state(state))
+}
+
+#[tauri::command]
+pub fn get_config(state: State<'_, AppState>) -> AppConfig {
+    state
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+#[tauri::command]
+pub fn save_config(cfg: AppConfig, state: State<'_, AppState>) -> Result<AppConfig, String> {
+    let mut normalized = cfg;
+    normalized.max_concurrent = normalized.max_concurrent.clamp(1, 4);
+
+    {
+        let mut guard = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        save_config_atomic(&state.config_path, &normalized).map_err(|e| e.to_string())?;
+        *guard = normalized.clone();
+    }
+
+    state.scheduler.set_max_concurrent(normalized.max_concurrent);
+    state.scheduler.set_ytdlp_resolver(make_ytdlp_resolver(
+        Arc::clone(&state.config),
+        state.bin_dir.clone(),
+    ));
+    Ok(normalized)
+}
+
+#[tauri::command]
+pub fn scan_tools(state: State<'_, AppState>) -> ToolSnapshot {
+    snapshot_from_state(&state)
+}
+
+#[tauri::command]
+pub async fn check_tool_updates(
+    force: bool,
+    state: State<'_, AppState>,
+) -> Result<Vec<CheckResult>, String> {
+    let channel = state
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .ytdlp_channel
+        .clone();
+    let now = Utc::now().to_rfc3339();
+    let targets = [ToolId::YtDlp, ToolId::Ffmpeg, ToolId::Deno];
+    let mut results = Vec::with_capacity(targets.len());
+
+    for tool_id in targets {
+        let record = state
+            .manifest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tools
+            .get(tool_id.manifest_key())
+            .cloned();
+
+        if !force
+            && !should_check_now(
+                record.as_ref().and_then(|r| r.last_checked_at.as_deref()),
+                &now,
+            )
+        {
+            if let Some(rec) = record.filter(|r| !r.version.is_empty()) {
+                results.push(CheckResult::UpToDate {
+                    version: rec.version,
+                });
+            } else {
+                results.push(CheckResult::NotModified);
+            }
+            continue;
+        }
+
+        let current_version = record
+            .as_ref()
+            .map(|r| r.version.as_str())
+            .filter(|v| !v.is_empty());
+        let prev_etag = if force {
+            None
+        } else {
+            record.as_ref().and_then(|r| r.etag.as_deref())
+        };
+
+        let result = check_github_release(
+            &state.http_client,
+            release_endpoint(tool_id, channel.clone()),
+            tool_id,
+            channel.clone(),
+            current_version,
+            prev_etag,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+        {
+            let mut manifest = state.manifest.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = manifest
+                .tools
+                .entry(tool_id.manifest_key().to_string())
+                .or_default();
+            entry.last_checked_at = Some(now.clone());
+            save_manifest_atomic(&state.bin_dir, &manifest).map_err(|e| e.to_string())?;
+        }
+
+        results.push(result);
+    }
+
+    Ok(results)
+}
+
+#[tauri::command]
+pub async fn install_or_update_tool(
+    tool_id: ToolId,
+    channel: Option<YtDlpChannel>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ToolSnapshot, String> {
+    install_or_update_tool_impl(&app, &state, tool_id, channel).await
+}
+
+#[tauri::command]
+pub async fn rollback_tool(
+    tool_id: ToolId,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ToolSnapshot, String> {
+    let _update_guard = state.tool_update_lock.lock().await;
+    ensure_tool_mutation_allowed(tool_id, state.scheduler.has_active_jobs())?;
+
+    let bin_dir = state.bin_dir.clone();
+    let rolled_back_ids = tokio::task::spawn_blocking(move || -> Result<Vec<(ToolId, String)>, ToolError> {
+        let mut restored = Vec::new();
+        let target_path = rollback_binary(&bin_dir, tool_id.exe_name())?;
+        let version = default_smoke_check(&target_path).unwrap_or_default();
+        restored.push((tool_id, version));
+
+        if matches!(tool_id, ToolId::Ffmpeg)
+            && bin_dir.join(ToolId::Ffprobe.prev_exe_name()).is_file()
+        {
+            if let Ok(ffprobe_path) = rollback_binary(&bin_dir, ToolId::Ffprobe.exe_name()) {
+                let v = default_smoke_check(&ffprobe_path).unwrap_or_default();
+                restored.push((ToolId::Ffprobe, v));
+            }
+        }
+        Ok(restored)
+    })
+    .await
+    .map_err(|e| format!("Rollback task failed: {e}"))?
+    .map_err(|e| e.to_string())?;
+
+    let now = Utc::now().to_rfc3339();
+    {
+        let mut manifest = state.manifest.lock().unwrap_or_else(|e| e.into_inner());
+        for (id, version) in rolled_back_ids {
+            let entry = manifest.tools.entry(id.manifest_key().to_string()).or_default();
+            entry.version = version;
+            entry.sha256 = None;
+            entry.etag = None;
+            entry.installed_at = Some(now.clone());
+        }
+        save_manifest_atomic(&state.bin_dir, &manifest).map_err(|e| e.to_string())?;
+    }
+
+    emit_rollback_notice(&app, tool_id, "Rolled back to previous binary".to_string());
+    Ok(snapshot_from_state(&state))
+}
+
+#[tauri::command]
+pub async fn fetch_media(
+    url: String,
+    include_playlist: bool,
+    state: State<'_, AppState>,
+) -> Result<MediaInfo, FetchErrorPayload> {
+    let cfg = state
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+
+    let ytdlp_path = resolve_tool(
+        ToolId::YtDlp,
+        &cfg.custom_paths,
+        &state.bin_dir,
+        system_path_lookup,
+    )
+    .map(|r| r.path)
+    .ok_or_else(|| FetchErrorPayload {
+        kind: ErrorKind::Unknown,
+        detail: "yt-dlp executable not found".to_string(),
+    })?;
+
+    let ffmpeg_dir = resolve_ffmpeg_dir(&cfg.custom_paths, &state.bin_dir);
+    let js_runtime = resolve_js_runtime(&cfg.custom_paths, &state.bin_dir, system_path_lookup);
+
+    let args = build_fetch_args(
+        &url,
+        include_playlist,
+        ffmpeg_dir.as_deref(),
+        js_runtime.as_ref(),
+        false,
+        cfg.cookies_browser.clone(),
+        cfg.cookies_file.as_deref(),
+    );
+
+    let (ok, stdout, stderr) = run_fetch_once(&ytdlp_path, &args).await?;
+    let (ok, stdout, stderr) = if !ok
+        && classify_stderr(&stderr) == ErrorKind::UnsupportedJsRuntimeFlag
+        && js_runtime.is_some()
+    {
+        let retry_args = build_fetch_args(
+            &url,
+            include_playlist,
+            ffmpeg_dir.as_deref(),
+            js_runtime.as_ref(),
+            true,
+            cfg.cookies_browser,
+            cfg.cookies_file.as_deref(),
+        );
+        run_fetch_once(&ytdlp_path, &retry_args).await?
+    } else {
+        (ok, stdout, stderr)
+    };
+
+    if !ok {
+        let kind = classify_stderr(&stderr);
+        return Err(FetchErrorPayload {
+            kind,
+            detail: stderr.trim().to_string(),
+        });
+    }
+
+    adapt_media_info(&stdout, &url).map_err(|err| FetchErrorPayload {
+        kind: ErrorKind::ExtractorBroken,
+        detail: format!("Failed to parse yt-dlp metadata JSON: {err}"),
+    })
+}
+
+#[tauri::command]
+pub async fn get_thumbnail(url: String, state: State<'_, AppState>) -> Result<String, String> {
+    let bytes = state
+        .thumb_cache
+        .fetch_or_get(&state.http_client, &url)
+        .await?;
+    let mime = detect_image_mime(&bytes);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok(format!("data:{mime};base64,{b64}"))
+}
+
+#[tauri::command]
+pub fn enqueue_download(
+    items: Vec<EnqueueItem>,
+    state: State<'_, AppState>,
+) -> Result<Vec<DownloadJob>, String> {
+    let cfg = state
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let ffmpeg_dir = resolve_ffmpeg_dir(&cfg.custom_paths, &state.bin_dir);
+    let js_runtime = resolve_js_runtime(&cfg.custom_paths, &state.bin_dir, system_path_lookup);
+
+    let mut jobs = Vec::with_capacity(items.len());
+    for item in items {
+        let req = DownloadRequest {
+            url: item.url,
+            preset: item.preset,
+            format_expr: item.format_expr,
+            container_override: item.container_override,
+            output_dir: cfg.output_dir.clone(),
+            filename_template: cfg.filename_template.clone(),
+            is_playlist_item: item.is_playlist_item,
+            playlist_title: item.playlist_title,
+            write_subs: item.write_subs,
+            sub_langs: item.sub_langs,
+            cookies_browser: cfg.cookies_browser.clone(),
+            cookies_file: cfg.cookies_file.clone(),
+            custom_args: cfg.custom_ytdlp_args.clone(),
+            ffmpeg_dir: ffmpeg_dir.clone(),
+            js_runtime: js_runtime.clone(),
+            disable_js_runtime_flag: false,
+        };
+        jobs.push(state.scheduler.enqueue(item.title, item.format_label, req));
+    }
+
+    Ok(jobs)
+}
+
+#[tauri::command]
+pub fn list_jobs(state: State<'_, AppState>) -> Vec<DownloadJob> {
+    state.scheduler.list_jobs()
+}
+
+#[tauri::command]
+pub fn cancel_job(job_id: String, state: State<'_, AppState>) -> bool {
+    state.scheduler.cancel_job(&job_id)
+}
+
+#[tauri::command]
+pub fn clear_finished(state: State<'_, AppState>) {
+    state.scheduler.clear_finished();
+}
+
+#[tauri::command]
+pub async fn retry_with_ytdlp_update(
+    job_id: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let job = state
+        .scheduler
+        .list_jobs()
+        .into_iter()
+        .find(|j| j.id == job_id)
+        .ok_or_else(|| format!("Job not found: {job_id}"))?;
+
+    if job.status.is_active() {
+        return Err("Cannot retry an active job.".to_string());
+    }
+
+    let (title, format_label, mut req) = (job.title, job.format_label, job.request);
+    install_or_update_tool_impl(&app, &state, ToolId::YtDlp, None).await?;
+
+    let custom = state
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .custom_paths
+        .clone();
+    req.ffmpeg_dir = resolve_ffmpeg_dir(&custom, &state.bin_dir);
+    req.js_runtime = resolve_js_runtime(&custom, &state.bin_dir, system_path_lookup);
+    req.disable_js_runtime_flag = false;
+
+    state.scheduler.enqueue(title, format_label, req);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn open_output_file(path: String, app: AppHandle) -> Result<(), String> {
+    let target = Path::new(&path);
+    if !target.exists() {
+        return Err(format!("File does not exist: {path}"));
+    }
+    app.opener()
+        .open_path(path, None::<&str>)
+        .map_err(|e| format!("Failed to open file: {e}"))
+}
+
+#[tauri::command]
+pub fn reveal_in_explorer(path: String) -> Result<(), String> {
+    let target = Path::new(&path);
+    if !target.exists() {
+        return Err(format!("Path does not exist: {path}"));
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let sanitized = target.to_string_lossy().replace('"', "");
+        std::process::Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{sanitized}\""))
+            .spawn()
+            .map_err(|e| format!("Failed to open Explorer: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .args(["-R", &path])
+            .spawn()
+            .map_err(|e| format!("Failed to reveal file in Finder: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let dir = target.parent().unwrap_or(target);
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| format!("Failed to open containing folder: {e}"))?;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn check_app_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<AppUpdateInfo>, String> {
+    app_updater::check_app_update(&app, state.updater_enabled).await
+}
+
+#[tauri::command]
+pub async fn install_app_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    app_updater::install_app_update(
+        &app,
+        state.updater_enabled,
+        state.scheduler.has_active_jobs(),
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn active_job_gate_blocks_ytdlp_ffmpeg_and_ffprobe() {
+        assert!(ensure_tool_mutation_allowed(ToolId::YtDlp, true).is_err());
+        assert!(ensure_tool_mutation_allowed(ToolId::Ffmpeg, true).is_err());
+        assert!(ensure_tool_mutation_allowed(ToolId::Ffprobe, true).is_err());
+        assert!(ensure_tool_mutation_allowed(ToolId::YtDlp, false).is_ok());
+        assert!(ensure_tool_mutation_allowed(ToolId::Ffmpeg, false).is_ok());
+        assert!(ensure_tool_mutation_allowed(ToolId::Deno, true).is_ok());
+    }
+
+    #[test]
+    fn parse_checksum_for_asset_supports_multi_and_single_hash_files() {
+        let multi = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  yt-dlp.exe\n";
+        assert_eq!(
+            parse_checksum_for_asset(multi, "yt-dlp.exe").as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        let single = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\n";
+        assert_eq!(
+            parse_checksum_for_asset(single, "deno-x86_64-pc-windows-msvc.zip").as_deref(),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        let mismatch_multi =
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  other.exe\n";
+        assert_eq!(parse_checksum_for_asset(mismatch_multi, "yt-dlp.exe"), None);
+    }
+
+    #[test]
+    fn detect_image_mime_identifies_common_formats() {
+        assert_eq!(detect_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), "image/jpeg");
+        assert_eq!(detect_image_mime(&[0x89, 0x50, 0x4E, 0x47, 0x0D]), "image/png");
+        assert_eq!(detect_image_mime(b"RIFF\x00\x00\x00\x00WEBP"), "image/webp");
+        assert_eq!(detect_image_mime(b"GIF89a"), "image/gif");
+    }
+
+    #[test]
+    fn staging_dir_guard_cleans_up_on_drop() {
+        let dir = TempDir::new().unwrap();
+        let staging = dir.path().join("staging-job");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("partial.bin"), b"data").unwrap();
+        {
+            let _guard = StagingDirGuard(staging.clone());
+        }
+        assert!(!staging.exists());
+    }
+}
