@@ -41,3 +41,6 @@ htmlcov/
 Thumbs.db
 desktop.ini
 
+# SDD local scratch workspace
+.superpowers/
+
