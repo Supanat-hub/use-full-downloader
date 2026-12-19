@@ -1,0 +1,126 @@
+import { describe, expect, it } from "vitest";
+import {
+  errorKindLabel,
+  errorRecoveryAction,
+  formatBytes,
+  formatDuration,
+  formatEta,
+  formatSpeed,
+} from "./format";
+import type { ErrorKind } from "./types";
+
+describe("formatBytes", () => {
+  it("returns em dash for null, undefined, NaN, or negative values", () => {
+    expect(formatBytes(null)).toBe("—");
+    expect(formatBytes(undefined)).toBe("—");
+    expect(formatBytes(Number.NaN)).toBe("—");
+    expect(formatBytes(-1)).toBe("—");
+  });
+
+  it("formats zero and small byte counts cleanly", () => {
+    expect(formatBytes(0)).toBe("0 B");
+    expect(formatBytes(512)).toBe("512 B");
+  });
+
+  it("formats binary units with sensible precision", () => {
+    expect(formatBytes(1024)).toBe("1.0 KB");
+    expect(formatBytes(1536)).toBe("1.5 KB");
+    expect(formatBytes(1024 * 1024)).toBe("1.0 MB");
+    expect(formatBytes(10.4 * 1024 * 1024)).toBe("10.4 MB");
+    expect(formatBytes(2.5 * 1024 * 1024 * 1024)).toBe("2.50 GB");
+    expect(formatBytes(1.25 * 1024 * 1024 * 1024 * 1024)).toBe("1.25 TB");
+  });
+});
+
+describe("formatSpeed", () => {
+  it("returns em dash for missing or invalid values", () => {
+    expect(formatSpeed(null)).toBe("—");
+    expect(formatSpeed(undefined)).toBe("—");
+    expect(formatSpeed(-10)).toBe("—");
+    expect(formatSpeed(Number.POSITIVE_INFINITY)).toBe("—");
+  });
+
+  it("appends /s to formatted byte rate", () => {
+    expect(formatSpeed(0)).toBe("0 B/s");
+    expect(formatSpeed(1024)).toBe("1.0 KB/s");
+    expect(formatSpeed(5.2 * 1024 * 1024)).toBe("5.2 MB/s");
+  });
+});
+
+describe("formatDuration", () => {
+  it("returns em dash for null, undefined, negative, or non-finite values", () => {
+    expect(formatDuration(null)).toBe("—");
+    expect(formatDuration(undefined)).toBe("—");
+    expect(formatDuration(-5)).toBe("—");
+    expect(formatDuration(Number.NaN)).toBe("—");
+  });
+
+  it("formats mm:ss for durations under an hour", () => {
+    expect(formatDuration(0)).toBe("0:00");
+    expect(formatDuration(9)).toBe("0:09");
+    expect(formatDuration(65)).toBe("1:05");
+    expect(formatDuration(3599)).toBe("59:59");
+    expect(formatDuration(65.9)).toBe("1:05");
+  });
+
+  it("formats hh:mm:ss for durations of an hour or more", () => {
+    expect(formatDuration(3600)).toBe("1:00:00");
+    expect(formatDuration(3661)).toBe("1:01:01");
+    expect(formatDuration(36000 + 120 + 5)).toBe("10:02:05");
+  });
+});
+
+describe("formatEta", () => {
+  it("returns em dash for missing or invalid values", () => {
+    expect(formatEta(null)).toBe("—");
+    expect(formatEta(undefined)).toBe("—");
+    expect(formatEta(-1)).toBe("—");
+    expect(formatEta(Number.NaN)).toBe("—");
+  });
+
+  it("formats seconds, minutes, and hours concisely", () => {
+    expect(formatEta(0)).toBe("0s");
+    expect(formatEta(45)).toBe("45s");
+    expect(formatEta(65)).toBe("1:05");
+    expect(formatEta(3661)).toBe("1:01:01");
+  });
+});
+
+describe("errorKindLabel", () => {
+  const allKinds: ErrorKind[] = [
+    "extractor_broken",
+    "auth_required",
+    "cookie_access_error",
+    "rate_limited",
+    "network_error",
+    "disk_full",
+    "unsupported_js_runtime_flag",
+    "cancelled",
+    "unknown",
+  ];
+
+  it("returns a non-empty Thai label for all 9 ErrorKind variants", () => {
+    const labels = new Set<string>();
+    for (const kind of allKinds) {
+      const label = errorKindLabel(kind);
+      expect(typeof label).toBe("string");
+      expect(label.trim().length).toBeGreaterThan(0);
+      labels.add(label);
+    }
+    expect(labels.size).toBe(allKinds.length);
+  });
+});
+
+describe("errorRecoveryAction", () => {
+  it("maps every ErrorKind to its expected recovery action", () => {
+    expect(errorRecoveryAction("extractor_broken")).toBe("update_ytdlp");
+    expect(errorRecoveryAction("auth_required")).toBe("open_cookies");
+    expect(errorRecoveryAction("cookie_access_error")).toBe("open_cookies");
+    expect(errorRecoveryAction("disk_full")).toBe("change_dir");
+    expect(errorRecoveryAction("network_error")).toBe("retry");
+    expect(errorRecoveryAction("rate_limited")).toBe("retry");
+    expect(errorRecoveryAction("unsupported_js_runtime_flag")).toBe("update_ytdlp");
+    expect(errorRecoveryAction("cancelled")).toBe("none");
+    expect(errorRecoveryAction("unknown")).toBe("none");
+  });
+});

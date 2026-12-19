@@ -1,0 +1,103 @@
+import type { ErrorKind, RecoveryAction } from "./types";
+
+const EM_DASH = "—";
+const BYTE_UNITS = ["B", "KB", "MB", "GB", "TB"] as const;
+
+export function formatBytes(bytes?: number | null): string {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes < 0) {
+    return EM_DASH;
+  }
+  if (bytes === 0) {
+    return "0 B";
+  }
+
+  let value = bytes;
+  let unitIndex = 0;
+  while (value >= 1024 && unitIndex < BYTE_UNITS.length - 1) {
+    value /= 1024;
+    unitIndex += 1;
+  }
+
+  if (unitIndex === 0) {
+    return `${Math.round(value)} B`;
+  }
+  if (unitIndex >= 3) {
+    return `${value.toFixed(2)} ${BYTE_UNITS[unitIndex]}`;
+  }
+  return `${value.toFixed(1)} ${BYTE_UNITS[unitIndex]}`;
+}
+
+export function formatSpeed(bps?: number | null): string {
+  if (bps === null || bps === undefined || !Number.isFinite(bps) || bps < 0) {
+    return EM_DASH;
+  }
+  return `${formatBytes(bps)}/s`;
+}
+
+export function formatDuration(secs?: number | null): string {
+  if (secs === null || secs === undefined || !Number.isFinite(secs) || secs < 0) {
+    return EM_DASH;
+  }
+  const total = Math.floor(secs);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+
+  if (hours > 0) {
+    return `${hours}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+  }
+  return `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
+
+export function formatEta(secs?: number | null): string {
+  if (secs === null || secs === undefined || !Number.isFinite(secs) || secs < 0) {
+    return EM_DASH;
+  }
+  const total = Math.floor(secs);
+  if (total < 60) {
+    return `${total}s`;
+  }
+  return formatDuration(total);
+}
+
+export function errorKindLabel(kind: ErrorKind): string {
+  switch (kind) {
+    case "extractor_broken":
+      return "ตัวดึงข้อมูลอาจล้าสมัยหรือไม่รองรับลิงก์นี้";
+    case "auth_required":
+      return "ต้องเข้าสู่ระบบหรือใช้ Cookies เพื่อเข้าถึงวิดีโอ";
+    case "cookie_access_error":
+      return "อ่าน Cookies จากเบราว์เซอร์ไม่สำเร็จ";
+    case "rate_limited":
+      return "ถูกจำกัดความถี่ชั่วคราว (Rate Limited)";
+    case "network_error":
+      return "เชื่อมต่อเครือข่ายไม่สำเร็จ";
+    case "disk_full":
+      return "พื้นที่ดิสก์ไม่เพียงพอ";
+    case "unsupported_js_runtime_flag":
+      return "yt-dlp รุ่นนี้ไม่รองรับตัวเลือก JS Runtime";
+    case "cancelled":
+      return "ยกเลิกแล้ว";
+    case "unknown":
+      return "เกิดข้อผิดพลาดที่ไม่ทราบสาเหตุ";
+  }
+}
+
+export function errorRecoveryAction(kind: ErrorKind): RecoveryAction {
+  switch (kind) {
+    case "extractor_broken":
+    case "unsupported_js_runtime_flag":
+      return "update_ytdlp";
+    case "auth_required":
+    case "cookie_access_error":
+      return "open_cookies";
+    case "disk_full":
+      return "change_dir";
+    case "network_error":
+    case "rate_limited":
+      return "retry";
+    case "cancelled":
+    case "unknown":
+      return "none";
+  }
+}
