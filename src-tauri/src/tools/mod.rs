@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod manifest;
 pub mod resolver;
+pub mod updater;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
