@@ -233,6 +233,15 @@ fn is_cancelled(inner: &Inner, job_id: &str, cancel_rx: &watch::Receiver<bool>) 
 
 fn emit_snapshot(inner: &Inner, seq: u64, job: DownloadJob) {
     let mut gate = inner.emit_gate.lock().unwrap_or_else(|e| e.into_inner());
+    let still_present = inner
+        .jobs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|e| e.job.id == job.id);
+    if !still_present {
+        return;
+    }
     let last_seq = gate.get(&job.id).copied().unwrap_or(0);
     if last_seq >= seq {
         return;
@@ -755,23 +764,45 @@ impl QueueScheduler {
     }
 
     pub fn clear_finished(&self) {
-        let active_ids: Vec<String> = {
+        let removed_ids: Vec<String> = {
             let mut jobs = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
-            jobs.retain(|e| e.job.status.is_active());
-            jobs.iter().map(|e| e.job.id.clone()).collect()
+            let mut removed = Vec::new();
+            jobs.retain(|e| {
+                if e.job.status.is_active() {
+                    true
+                } else {
+                    removed.push(e.job.id.clone());
+                    false
+                }
+            });
+            removed
         };
 
-        self.inner
-            .handles
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|id, _| active_ids.contains(id));
+        if removed_ids.is_empty() {
+            return;
+        }
 
-        self.inner
-            .emit_gate
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|id, _| active_ids.contains(id));
+        {
+            let mut handles = self
+                .inner
+                .handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for id in &removed_ids {
+                handles.remove(id);
+            }
+        }
+
+        {
+            let mut gate = self
+                .inner
+                .emit_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for id in &removed_ids {
+                gate.remove(id);
+            }
+        }
     }
 
     pub fn should_hide_on_close(has_active: bool) -> bool {
@@ -1265,6 +1296,74 @@ mod tests {
             recorded.len(),
             cancel_idx + 1,
             "stale snapshot with seq <= cancel seq must be dropped after Cancelled"
+        );
+
+        scheduler.cancel_all_and_wait().await;
+    }
+
+    #[tokio::test]
+    async fn emit_snapshot_drops_cleared_job_without_reinserting_gate() {
+        let events: Arc<Mutex<Vec<DownloadJob>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_clone = Arc::clone(&events);
+        let emit: EmitFn = Arc::new(move |job| {
+            events_clone.lock().unwrap().push(job);
+        });
+        let factory: CommandFactory =
+            Arc::new(|_path: &Path, _args: &[String]| shell_command(progress_then_sleep_script()));
+
+        let scheduler = QueueScheduler::new_for_test(1, emit, fake_resolver(), factory);
+        let job = scheduler.enqueue(
+            "Cleared".to_string(),
+            "MP4".to_string(),
+            sample_request("https://example.com/cleared"),
+        );
+
+        let entered_downloading = wait_until(Duration::from_secs(5), || {
+            scheduler
+                .list_jobs()
+                .iter()
+                .any(|j| j.id == job.id && j.status == JobStatus::Downloading)
+        })
+        .await;
+        assert!(entered_downloading, "job should reach Downloading status");
+
+        let stale_seq = {
+            let jobs = scheduler.inner.jobs.lock().unwrap();
+            jobs.iter().find(|e| e.job.id == job.id).unwrap().seq
+        };
+        let mut stale_downloading = job.clone();
+        stale_downloading.status = JobStatus::Downloading;
+        stale_downloading.downloaded = 456;
+
+        assert!(scheduler.cancel_job(&job.id));
+        scheduler.clear_finished();
+        assert!(
+            !scheduler
+                .inner
+                .emit_gate
+                .lock()
+                .unwrap()
+                .contains_key(&job.id),
+            "clear_finished should remove finished job from emit_gate"
+        );
+
+        let count_before_stale = events.lock().unwrap().len();
+        emit_snapshot(&scheduler.inner, stale_seq, stale_downloading);
+
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(
+            recorded.len(),
+            count_before_stale,
+            "stale snapshot for cleared job must be dropped"
+        );
+        assert!(
+            !scheduler
+                .inner
+                .emit_gate
+                .lock()
+                .unwrap()
+                .contains_key(&job.id),
+            "dropped stale snapshot must not re-insert job into emit_gate"
         );
 
         scheduler.cancel_all_and_wait().await;
