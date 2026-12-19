@@ -10,6 +10,7 @@ import type {
   EnqueueItem,
   FetchErrorPayload,
   MediaInfo,
+  PlaylistEntry,
   ThemeMode,
   ToolId,
   ToolSnapshot,
@@ -51,6 +52,11 @@ export const PRESET_OPTIONS: readonly PresetOptionMeta[] = [
 
 export function presetLabel(preset: DefaultPreset): string {
   return PRESET_OPTIONS.find((item) => item.id === preset)?.label ?? preset;
+}
+
+export function playlistEntryKey(entry: PlaylistEntry, index: number): string {
+  const id = entry.id.trim();
+  return id ? `${index}:${id}` : `idx:${index}:${entry.url}`;
 }
 
 function applyTheme(theme: ThemeMode): void {
@@ -258,18 +264,24 @@ export const appState = {
         await ipc.onQueueJobUpdated((job) => {
           queue = upsertJob(queue, job);
         }),
+      );
+      unlisteners.push(
         await ipc.onToolUpdateProgress((progress) => {
           toolProgress = { ...toolProgress, [progress.tool_id]: progress };
           if (progress.tool_id === "ffmpeg") {
             toolProgress = { ...toolProgress, ffprobe: progress };
           }
         }),
+      );
+      unlisteners.push(
         await ipc.onToolRollbackNotice((payload) => {
           notice = {
             kind: "warn",
             message: `ย้อนกลับเวอร์ชันเครื่องมือ (${payload.tool_id}): ${payload.reason}`,
           };
         }),
+      );
+      unlisteners.push(
         await ipc.onAppUpdateAvailable((info) => {
           appUpdate = info;
         }),
@@ -287,6 +299,10 @@ export const appState = {
           // Offline or unsigned local build — ignore silently.
         });
     } catch (err) {
+      for (const unlisten of unlisteners) {
+        unlisten();
+      }
+      unlisteners.length = 0;
       notice = {
         kind: "error",
         message: `เริ่มต้นโปรแกรมไม่สำเร็จ: ${toErrorMessage(err)}`,
@@ -392,8 +408,8 @@ export const appState = {
     }
     try {
       const jobs = await ipc.enqueueDownload(items);
-      for (const job of jobs) {
-        queue = upsertJob(queue, job);
+      for (let i = jobs.length - 1; i >= 0; i -= 1) {
+        queue = upsertJob(queue, jobs[i]);
       }
       notice = {
         kind: "ok",
@@ -498,6 +514,12 @@ export const appState = {
       tools = snapshot;
       return snapshot;
     } catch (err) {
+      const nextProgress = { ...toolProgress };
+      delete nextProgress[toolId];
+      if (toolId === "ffmpeg") {
+        delete nextProgress.ffprobe;
+      }
+      toolProgress = nextProgress;
       notice = {
         kind: "error",
         message: `ติดตั้ง/อัปเดต ${toolId} ไม่สำเร็จ: ${toErrorMessage(err)}`,
@@ -518,7 +540,7 @@ export const appState = {
       if (!tools.ytdlp.path) {
         targets.push("yt_dlp");
       }
-      if (!tools.ffmpeg.path) {
+      if (!tools.ffmpeg.path || !tools.ffprobe.path) {
         targets.push("ffmpeg");
       }
       if (!tools.js_runtime) {

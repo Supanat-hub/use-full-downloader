@@ -70,7 +70,7 @@
 <header class="command-strip">
   <div class="wordmark brand" aria-label="Use Full Downloader">[ ufd ]</div>
 
-  <form class="command-form" onsubmit={handleSubmit}>
+  <form class="command-form" onsubmit={handleSubmit} novalidate>
     <label for="ufd-url-input" class="sr-only">วางลิงก์วิดีโอหรือเพลย์ลิสต์</label>
     <input
       bind:this={inputEl}

@@ -8,6 +8,7 @@
   import {
     PRESET_OPTIONS,
     appState,
+    playlistEntryKey,
     presetLabel,
   } from "../lib/stores.svelte";
   import type {
@@ -79,7 +80,7 @@
       selectedVideoId = null;
       selectedAudioId = null;
       selectedPlaylistIds = current?.is_playlist
-        ? new Set(current.entries.map((entry) => entry.id))
+        ? new Set(current.entries.map((entry, index) => playlistEntryKey(entry, index)))
         : new Set();
     }
   });
@@ -187,8 +188,17 @@
   }
 
   async function clearCookiesFile(): Promise<void> {
+    const prev = cookiesFile;
     cookiesFile = null;
-    await persistAdvancedConfigIfNeeded();
+    try {
+      await persistAdvancedConfigIfNeeded();
+    } catch (err) {
+      cookiesFile = prev;
+      appState.setNotice({
+        kind: "error",
+        message: `ล้างไฟล์ cookies ไม่สำเร็จ: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
   }
 
   async function handleSaveAdvancedConfig(): Promise<void> {
@@ -272,6 +282,11 @@
         sub_langs: uiMode === "advanced" && writeSubs ? subLangs.trim() || "th,en" : null,
       };
       await appState.enqueue([item]);
+    } catch (err) {
+      appState.setNotice({
+        kind: "error",
+        message: `บันทึกการตั้งค่าก่อนเพิ่มลงคิวไม่สำเร็จ: ${err instanceof Error ? err.message : String(err)}`,
+      });
     } finally {
       enqueueBusy = false;
     }
@@ -284,7 +299,9 @@
     const entries =
       mode === "all"
         ? media.entries
-        : media.entries.filter((entry) => selectedPlaylistIds.has(entry.id));
+        : media.entries.filter((entry, index) =>
+            selectedPlaylistIds.has(playlistEntryKey(entry, index)),
+          );
 
     if (entries.length === 0) {
       appState.setNotice({
@@ -311,6 +328,11 @@
         sub_langs: uiMode === "advanced" && writeSubs ? subLangs.trim() || "th,en" : null,
       }));
       await appState.enqueue(items);
+    } catch (err) {
+      appState.setNotice({
+        kind: "error",
+        message: `บันทึกการตั้งค่าก่อนเพิ่มเพลย์ลิสต์ไม่สำเร็จ: ${err instanceof Error ? err.message : String(err)}`,
+      });
     } finally {
       enqueueBusy = false;
     }

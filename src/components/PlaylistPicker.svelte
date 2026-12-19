@@ -1,6 +1,13 @@
 <script lang="ts">
   import { formatDuration } from "../lib/format";
+  import { playlistEntryKey } from "../lib/stores.svelte";
   import type { PlaylistEntry } from "../lib/types";
+
+  interface KeyedEntry {
+    key: string;
+    index: number;
+    entry: PlaylistEntry;
+  }
 
   interface Props {
     entries: PlaylistEntry[];
@@ -12,32 +19,40 @@
 
   let query = $state("");
 
-  const filteredEntries = $derived.by((): PlaylistEntry[] => {
+  const keyedEntries = $derived.by((): KeyedEntry[] =>
+    entries.map((entry, index) => ({
+      key: playlistEntryKey(entry, index),
+      index,
+      entry,
+    })),
+  );
+
+  const filteredEntries = $derived.by((): KeyedEntry[] => {
     const q = query.trim().toLowerCase();
     if (!q) {
-      return entries;
+      return keyedEntries;
     }
-    return entries.filter(
-      (entry) =>
+    return keyedEntries.filter(
+      ({ entry }) =>
         entry.title.toLowerCase().includes(q) ||
         (entry.uploader?.toLowerCase().includes(q) ?? false),
     );
   });
 
-  function toggleOne(id: string): void {
+  function toggleOne(key: string): void {
     const next = new Set(selectedIds);
-    if (next.has(id)) {
-      next.delete(id);
+    if (next.has(key)) {
+      next.delete(key);
     } else {
-      next.add(id);
+      next.add(key);
     }
     onChangeSelection(next);
   }
 
   function selectAllVisible(): void {
     const next = new Set(selectedIds);
-    for (const entry of filteredEntries) {
-      next.add(entry.id);
+    for (const item of filteredEntries) {
+      next.add(item.key);
     }
     onChangeSelection(next);
   }
@@ -68,23 +83,23 @@
   </div>
 
   <div class="picker-list" role="group" aria-label="รายการในเพลย์ลิสต์">
-    {#each filteredEntries as entry, index (entry.id)}
-      {@const checked = selectedIds.has(entry.id)}
+    {#each filteredEntries as item (item.key)}
+      {@const checked = selectedIds.has(item.key)}
       <label class="hairline-row picker-row">
         <input
           type="checkbox"
           class="picker-checkbox"
           checked={checked}
-          onchange={() => toggleOne(entry.id)}
+          onchange={() => toggleOne(item.key)}
         />
-        <span class="picker-index mono-num">{index + 1}</span>
+        <span class="picker-index mono-num">{item.index + 1}</span>
         <span class="picker-meta">
-          <span class="picker-title">{entry.title}</span>
-          {#if entry.uploader}
-            <span class="picker-uploader">{entry.uploader}</span>
+          <span class="picker-title">{item.entry.title}</span>
+          {#if item.entry.uploader}
+            <span class="picker-uploader">{item.entry.uploader}</span>
           {/if}
         </span>
-        <span class="picker-duration mono-num">{formatDuration(entry.duration)}</span>
+        <span class="picker-duration mono-num">{formatDuration(item.entry.duration)}</span>
       </label>
     {:else}
       <div class="picker-empty">ไม่พบรายการที่ตรงกับคำค้น</div>
