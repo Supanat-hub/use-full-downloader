@@ -1,0 +1,482 @@
+/* Hallmark Utilitarian Controls — 8 interactive states on every control:
+   default, :hover, :focus-visible, :active, :disabled,
+   [data-state="loading"], [data-state="error"], [data-state="success"] */
+
+/* ---------- Buttons ---------- */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  height: 32px;
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-ctrl);
+  border: 1px solid var(--color-rule);
+  background: var(--color-paper-2);
+  color: var(--color-ink);
+  font-weight: var(--weight-medium);
+  font-size: 13px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard),
+    opacity var(--duration-fast) var(--ease-standard);
+}
+
+.btn:hover:not(:disabled):not([aria-disabled="true"]) {
+  background: var(--color-paper-3);
+  border-color: var(--color-neutral);
+}
+
+.btn:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+.btn:active:not(:disabled):not([aria-disabled="true"]) {
+  background: var(--color-paper-3);
+  transform: translateY(0.5px);
+}
+
+.btn:disabled,
+.btn[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn[data-state="loading"] {
+  cursor: progress;
+  opacity: 0.78;
+  border-color: var(--color-neutral);
+}
+
+.btn[data-state="error"] {
+  border-color: var(--color-err);
+  color: var(--color-err);
+}
+
+.btn[data-state="success"] {
+  border-color: var(--color-ok);
+  color: var(--color-ok);
+}
+
+/* Primary CTA (Signal Vermilion) */
+.btn-primary {
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+  color: var(--color-on-accent);
+  font-weight: var(--weight-semibold);
+}
+
+.btn-primary:hover:not(:disabled):not([aria-disabled="true"]) {
+  background: var(--color-accent-hover);
+  border-color: var(--color-accent-hover);
+}
+
+.btn-primary:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+.btn-primary:active:not(:disabled):not([aria-disabled="true"]) {
+  background: var(--color-accent-hover);
+  transform: translateY(0.5px);
+}
+
+.btn-primary:disabled,
+.btn-primary[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn-primary[data-state="loading"] {
+  cursor: progress;
+  opacity: 0.8;
+}
+
+.btn-primary[data-state="error"] {
+  background: var(--color-err);
+  border-color: var(--color-err);
+  color: var(--color-on-accent);
+}
+
+.btn-primary[data-state="success"] {
+  background: var(--color-ok);
+  border-color: var(--color-ok);
+  color: var(--color-on-accent);
+}
+
+/* Ghost Button */
+.btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--color-muted);
+}
+
+.btn-ghost:hover:not(:disabled):not([aria-disabled="true"]) {
+  background: var(--color-paper-2);
+  border-color: transparent;
+  color: var(--color-ink);
+}
+
+.btn-ghost:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+.btn-ghost:active:not(:disabled):not([aria-disabled="true"]) {
+  background: var(--color-paper-3);
+  color: var(--color-ink);
+}
+
+.btn-ghost:disabled,
+.btn-ghost[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn-ghost[data-state="loading"] {
+  cursor: progress;
+  opacity: 0.72;
+}
+
+.btn-ghost[data-state="error"] {
+  color: var(--color-err);
+}
+
+.btn-ghost[data-state="success"] {
+  color: var(--color-ok);
+}
+
+/* ---------- Segmented Toggle ---------- */
+
+.seg-toggle {
+  display: inline-flex;
+  align-items: stretch;
+  padding: 2px;
+  gap: 2px;
+  border-radius: var(--radius-ctrl);
+  border: 1px solid var(--color-rule);
+  background: var(--color-paper-2);
+}
+
+.seg-toggle > button,
+.seg-toggle-item {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  height: 26px;
+  padding: 0 var(--space-2);
+  border: 1px solid transparent;
+  border-radius: var(--radius-frame);
+  background: transparent;
+  color: var(--color-muted);
+  font-size: 12px;
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.seg-toggle > button:hover:not(:disabled),
+.seg-toggle-item:hover:not(:disabled) {
+  color: var(--color-ink);
+  background: var(--color-paper-3);
+}
+
+.seg-toggle > button:focus-visible,
+.seg-toggle-item:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 1px;
+}
+
+.seg-toggle > button:active:not(:disabled),
+.seg-toggle-item:active:not(:disabled) {
+  background: var(--color-paper-3);
+}
+
+.seg-toggle > button:disabled,
+.seg-toggle-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.seg-toggle > button[aria-pressed="true"],
+.seg-toggle > button[aria-selected="true"],
+.seg-toggle > button[data-active="true"],
+.seg-toggle-item[aria-pressed="true"],
+.seg-toggle-item[aria-selected="true"],
+.seg-toggle-item[data-active="true"] {
+  background: var(--color-paper);
+  border-color: var(--color-rule);
+  color: var(--color-ink);
+}
+
+.seg-toggle[data-state="loading"],
+.seg-toggle > button[data-state="loading"],
+.seg-toggle-item[data-state="loading"] {
+  cursor: progress;
+  opacity: 0.78;
+}
+
+.seg-toggle[data-state="error"],
+.seg-toggle > button[data-state="error"],
+.seg-toggle-item[data-state="error"] {
+  border-color: var(--color-err);
+  color: var(--color-err);
+}
+
+.seg-toggle[data-state="success"],
+.seg-toggle > button[data-state="success"],
+.seg-toggle-item[data-state="success"] {
+  border-color: var(--color-ok);
+  color: var(--color-ok);
+}
+
+/* ---------- Input Field ---------- */
+
+.input-field {
+  width: 100%;
+  height: 32px;
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-ctrl);
+  border: 1px solid var(--color-rule);
+  background: var(--color-paper);
+  color: var(--color-ink);
+  font-size: 13px;
+  transition:
+    border-color var(--duration-fast) var(--ease-standard),
+    background-color var(--duration-fast) var(--ease-standard);
+}
+
+.input-field::placeholder {
+  color: var(--color-neutral);
+}
+
+.input-field:hover:not(:disabled):not([readonly]) {
+  border-color: var(--color-neutral);
+}
+
+.input-field:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: -1px;
+  border-color: var(--color-focus);
+}
+
+.input-field:active:not(:disabled) {
+  border-color: var(--color-ink);
+}
+
+.input-field:disabled,
+.input-field[aria-disabled="true"] {
+  background: var(--color-paper-2);
+  color: var(--color-muted);
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.input-field[data-state="loading"] {
+  cursor: progress;
+  border-color: var(--color-accent);
+  background: var(--color-paper-2);
+}
+
+.input-field[data-state="error"] {
+  border-color: var(--color-err);
+}
+
+.input-field[data-state="success"] {
+  border-color: var(--color-ok);
+}
+
+/* ---------- Hairline Row (Flat Queue / Table Rows) ---------- */
+
+.hairline-row {
+  border-bottom: 1px solid var(--color-rule);
+  background: transparent;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard);
+}
+
+.hairline-row:hover {
+  background: var(--color-paper-2);
+}
+
+.hairline-row:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: -2px;
+}
+
+.hairline-row:active {
+  background: var(--color-paper-3);
+}
+
+.hairline-row:disabled,
+.hairline-row[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.hairline-row[data-state="loading"] {
+  background: var(--color-paper-2);
+}
+
+.hairline-row[data-state="error"] {
+  border-bottom-color: var(--color-err);
+}
+
+.hairline-row[data-state="success"] {
+  border-bottom-color: var(--color-rule);
+}
+
+/* ---------- Progress Rail (3px) ---------- */
+
+.progress-rail {
+  position: relative;
+  width: 100%;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--color-paper-3);
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--color-accent);
+  transition:
+    width var(--duration-fast) var(--ease-standard),
+    background-color var(--duration-fast) var(--ease-standard);
+}
+
+.progress-rail[data-state="loading"] .progress-fill,
+.progress-fill[data-state="loading"] {
+  background: var(--color-accent);
+}
+
+.progress-rail[data-state="error"] .progress-fill,
+.progress-fill[data-state="error"] {
+  background: var(--color-err);
+}
+
+.progress-rail[data-state="success"] .progress-fill,
+.progress-fill[data-state="success"] {
+  background: var(--color-ok);
+}
+
+.progress-rail[data-indeterminate="true"] .progress-fill {
+  width: 35%;
+  animation: ufd-indeterminate 1.1s var(--ease-standard) infinite;
+}
+
+@keyframes ufd-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+/* ---------- Slide-Over Drawer ---------- */
+
+.drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: oklch(15% 0.008 72 / 0.45);
+}
+
+.drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 50;
+  width: min(460px, 100vw);
+  display: flex;
+  flex-direction: column;
+  background: var(--color-paper);
+  border-left: 1px solid var(--color-rule);
+  color: var(--color-ink);
+  transition: transform var(--duration-base) var(--ease-standard);
+}
+
+.drawer:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: -2px;
+}
+
+/* ---------- Status Dot & Badge ---------- */
+
+.status-dot {
+  display: inline-block;
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--color-neutral);
+}
+
+.status-dot[data-state="loading"] {
+  background: var(--color-accent);
+}
+
+.status-dot[data-state="ok"],
+.status-dot[data-state="success"] {
+  background: var(--color-ok);
+}
+
+.status-dot[data-state="warn"] {
+  background: var(--color-warn);
+}
+
+.status-dot[data-state="error"] {
+  background: var(--color-err);
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 2px 6px;
+  border-radius: var(--radius-frame);
+  border: 1px solid var(--color-rule);
+  background: var(--color-paper-2);
+  color: var(--color-muted);
+  font-size: 11px;
+  font-weight: var(--weight-medium);
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.badge[data-state="loading"] {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+}
+
+.badge[data-state="ok"],
+.badge[data-state="success"] {
+  border-color: var(--color-ok);
+  color: var(--color-ok);
+}
+
+.badge[data-state="warn"] {
+  border-color: var(--color-warn);
+  color: var(--color-warn);
+}
+
+.badge[data-state="error"] {
+  border-color: var(--color-err);
+  color: var(--color-err);
+}

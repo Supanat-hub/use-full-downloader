@@ -1,0 +1,100 @@
+/* Hallmark · genre: modern-minimal · macrostructure: Workbench (3-zone desktop) · theme: custom (Workshop Paper / Studio Rack) · enrichment: none · nav: command-strip · footer: status-bar */
+
+:root {
+  color-scheme: light;
+
+  /* Workshop Paper (Light Mode) */
+  --color-paper: oklch(96.5% 0.008 82);
+  --color-paper-2: oklch(93.5% 0.010 80);
+  --color-paper-3: oklch(90.5% 0.011 80);
+  --color-rule: oklch(82% 0.010 80);
+  --color-neutral: oklch(55% 0.008 78);
+  --color-muted: oklch(42% 0.009 75);
+  --color-ink: oklch(19% 0.010 68);
+  --color-accent: oklch(58% 0.19 42);
+  --color-accent-hover: oklch(52% 0.19 42);
+  --color-focus: oklch(55% 0.19 42);
+  --color-ok: oklch(50% 0.14 148);
+  --color-warn: oklch(58% 0.15 72);
+  --color-err: oklch(52% 0.18 28);
+  --color-on-accent: oklch(98% 0.005 80);
+
+  /* Typography */
+  --font-display: "Space Grotesk", "IBM Plex Sans Thai", sans-serif;
+  --font-body: "IBM Plex Sans Thai", sans-serif;
+  --font-mono: "JetBrains Mono", monospace;
+  --weight-body: 400;
+  --weight-medium: 500;
+  --weight-semibold: 600;
+  --weight-bold: 700;
+
+  /* Geometry & Spacing */
+  --radius-ctrl: 5px;
+  --radius-frame: 4px;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* Workbench Chrome */
+  --height-command-strip: 52px;
+  --height-status-bar: 28px;
+
+  /* Motion (120-180ms, no overshoot) */
+  --duration-fast: 120ms;
+  --duration-base: 160ms;
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+}
+
+/* Studio Rack (Explicit Dark Mode) */
+:root[data-theme="dark"],
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --color-paper: oklch(15% 0.008 72);
+  --color-paper-2: oklch(18.5% 0.009 72);
+  --color-paper-3: oklch(22% 0.010 72);
+  --color-rule: oklch(29% 0.009 72);
+  --color-neutral: oklch(58% 0.008 74);
+  --color-muted: oklch(72% 0.007 76);
+  --color-ink: oklch(93% 0.006 80);
+  --color-accent: oklch(67% 0.17 42);
+  --color-accent-hover: oklch(72% 0.17 42);
+  --color-focus: oklch(69% 0.17 42);
+  --color-ok: oklch(68% 0.13 148);
+  --color-warn: oklch(74% 0.14 76);
+  --color-err: oklch(66% 0.17 28);
+  --color-on-accent: oklch(15% 0.008 72);
+
+  /* Dark mode optical weight compensation */
+  --weight-body: 350;
+}
+
+/* Studio Rack (System Auto Dark Mode) */
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="auto"],
+  :root:not([data-theme]) {
+    color-scheme: dark;
+
+    --color-paper: oklch(15% 0.008 72);
+    --color-paper-2: oklch(18.5% 0.009 72);
+    --color-paper-3: oklch(22% 0.010 72);
+    --color-rule: oklch(29% 0.009 72);
+    --color-neutral: oklch(58% 0.008 74);
+    --color-muted: oklch(72% 0.007 76);
+    --color-ink: oklch(93% 0.006 80);
+    --color-accent: oklch(67% 0.17 42);
+    --color-accent-hover: oklch(72% 0.17 42);
+    --color-focus: oklch(69% 0.17 42);
+    --color-ok: oklch(68% 0.13 148);
+    --color-warn: oklch(74% 0.14 76);
+    --color-err: oklch(66% 0.17 28);
+    --color-on-accent: oklch(15% 0.008 72);
+
+    --weight-body: 350;
+  }
+}
