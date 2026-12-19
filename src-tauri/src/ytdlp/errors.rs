@@ -124,8 +124,6 @@ pub fn classify_stderr(stderr: &str) -> ErrorKind {
             "members only",
             "join this channel",
             "http error 401",
-            "http error 403",
-            "forbidden",
             "use --cookies",
             "cookies are required",
             "age-restricted",
@@ -136,6 +134,12 @@ pub fn classify_stderr(stderr: &str) -> ErrorKind {
         ],
     ) {
         return ErrorKind::AuthRequired;
+    }
+
+    // Check HTTP 403 / forbidden before NetworkError so strings like
+    // "unable to download webpage: HTTP Error 403: Forbidden" map to ExtractorBroken.
+    if contains_any(&lower, &["http error 403", "403 forbidden", "forbidden"]) {
+        return ErrorKind::ExtractorBroken;
     }
 
     if contains_any(
@@ -228,7 +232,11 @@ mod tests {
             ErrorKind::AuthRequired
         );
         assert_eq!(
-            classify_stderr("ERROR: unable to download webpage: HTTP Error 403: Forbidden"),
+            classify_stderr("ERROR: HTTP Error 401: Unauthorized"),
+            ErrorKind::AuthRequired
+        );
+        assert_eq!(
+            classify_stderr("ERROR: Private video. HTTP Error 403: Forbidden"),
             ErrorKind::AuthRequired
         );
     }
@@ -273,6 +281,14 @@ mod tests {
         );
         assert_eq!(
             classify_stderr("ERROR: Unsupported URL: https://example.com/weird"),
+            ErrorKind::ExtractorBroken
+        );
+        assert_eq!(
+            classify_stderr("ERROR: unable to download webpage: HTTP Error 403: Forbidden"),
+            ErrorKind::ExtractorBroken
+        );
+        assert_eq!(
+            classify_stderr("ERROR: 403 Forbidden"),
             ErrorKind::ExtractorBroken
         );
     }

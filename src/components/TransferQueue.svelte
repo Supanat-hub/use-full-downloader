@@ -155,8 +155,9 @@
   }
 
   async function handleClearFinished(): Promise<void> {
-    await appState.clearFinished();
-    dismissedIds = new Set();
+    if (await appState.clearFinished()) {
+      dismissedIds = new Set();
+    }
   }
 
   async function handleRetry(job: DownloadJob): Promise<void> {

@@ -440,15 +440,17 @@ export const appState = {
     }
   },
 
-  async clearFinished(): Promise<void> {
+  async clearFinished(): Promise<boolean> {
     try {
       await ipc.clearFinished();
       queue = queue.filter(isActiveJob);
+      return true;
     } catch (err) {
       notice = {
         kind: "error",
         message: `ล้างรายการที่เสร็จแล้วไม่สำเร็จ: ${toErrorMessage(err)}`,
       };
+      return false;
     }
   },
 

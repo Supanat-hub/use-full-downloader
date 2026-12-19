@@ -534,7 +534,7 @@
           />
           <div class="adv-preset-row">
             <span class="field-label">Preset สำหรับรายการที่เลือก</span>
-            <div class="seg-toggle" role="group" aria-label="Preset สำหรับเพลย์ลิสต์">
+            <div class="seg-toggle adv-preset-toggle" role="group" aria-label="Preset สำหรับเพลย์ลิสต์">
               {#each PRESET_OPTIONS as preset (preset.id)}
                 <button
                   type="button"
@@ -917,7 +917,7 @@
 
   .preset-grid {
     display: grid;
-    grid-template-columns: repeat(6, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: var(--space-2);
   }
 
@@ -998,6 +998,16 @@
     gap: var(--space-2);
   }
 
+  .adv-preset-toggle {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    width: 100%;
+  }
+
+  .adv-preset-toggle > button {
+    min-width: 0;
+  }
+
   .adv-summary-bar {
     display: flex;
     align-items: center;
@@ -1062,7 +1072,11 @@
     }
 
     .preset-grid {
-      grid-template-columns: repeat(3, minmax(0, 1fr));
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .adv-preset-toggle {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
     }
 
     .adv-options-grid {

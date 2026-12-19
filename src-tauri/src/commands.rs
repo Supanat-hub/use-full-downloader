@@ -602,6 +602,19 @@ fn plan_tool_check<'a>(
     }
 }
 
+fn apply_tool_check_result(entry: &mut ToolRecord, result: &CheckResult, now_rfc3339: &str) {
+    match result {
+        CheckResult::UpdateAvailable(candidate) => {
+            entry.etag = candidate.etag.clone();
+            // Do not advance last_checked_at on UpdateAvailable so pending updates
+            // are not silenced for 24h after restarting the app.
+        }
+        CheckResult::NotModified | CheckResult::UpToDate { .. } => {
+            entry.last_checked_at = Some(now_rfc3339.to_string());
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn check_tool_updates(
     force: bool,
@@ -616,6 +629,8 @@ pub async fn check_tool_updates(
     let now = Utc::now().to_rfc3339();
     let targets = [ToolId::YtDlp, ToolId::Ffmpeg, ToolId::Deno];
     let mut results = Vec::with_capacity(targets.len());
+    let mut errors = Vec::new();
+    let mut checked_count = 0usize;
 
     for tool_id in targets {
         let record = state
@@ -642,7 +657,8 @@ pub async fn check_tool_updates(
                 } => (current_version, prev_etag),
             };
 
-        let result = check_github_release(
+        checked_count += 1;
+        let result = match check_github_release(
             &state.http_client,
             release_endpoint(tool_id, channel.clone()),
             tool_id,
@@ -651,7 +667,15 @@ pub async fn check_tool_updates(
             prev_etag,
         )
         .await
-        .map_err(|e| e.to_string())?;
+        {
+            Ok(res) => res,
+            Err(err) => {
+                let msg = format!("{}: {err}", tool_id.manifest_key());
+                eprintln!("Tool update check failed for {msg}");
+                errors.push(msg);
+                continue;
+            }
+        };
 
         {
             let mut manifest = state.manifest.lock().unwrap_or_else(|e| e.into_inner());
@@ -659,11 +683,15 @@ pub async fn check_tool_updates(
                 .tools
                 .entry(tool_id.manifest_key().to_string())
                 .or_default();
-            entry.last_checked_at = Some(now.clone());
+            apply_tool_check_result(entry, &result, &now);
             save_manifest_atomic(&state.bin_dir, &manifest).map_err(|e| e.to_string())?;
         }
 
         results.push(result);
+    }
+
+    if checked_count > 0 && errors.len() == checked_count {
+        return Err(errors.join("; "));
     }
 
     Ok(results)
@@ -1062,5 +1090,54 @@ mod tests {
                 cached_version: Some("2026.12.01".to_string()),
             }
         );
+    }
+
+    #[test]
+    fn apply_tool_check_result_persists_etag_and_preserves_throttle_on_update() {
+        use crate::tools::updater::UpdateCandidate;
+
+        let now = "2026-12-19T12:00:00Z";
+        let prev_checked = "2026-12-18T10:00:00Z";
+        let mut record = ToolRecord {
+            version: "2026.12.01".to_string(),
+            channel: Some("stable".to_string()),
+            sha256: None,
+            source_url: "https://example.invalid/yt-dlp.exe".to_string(),
+            etag: Some("\"etag-old\"".to_string()),
+            last_checked_at: Some(prev_checked.to_string()),
+            installed_at: Some(prev_checked.to_string()),
+        };
+
+        let update = CheckResult::UpdateAvailable(UpdateCandidate {
+            tool_id: ToolId::YtDlp,
+            version: "2026.12.19".to_string(),
+            channel: Some("stable".to_string()),
+            asset_name: "yt-dlp.exe".to_string(),
+            asset_url: "https://example.invalid/yt-dlp-new.exe".to_string(),
+            asset_size: Some(1234),
+            checksum_url: None,
+            api_digest_sha256: None,
+            etag: Some("\"etag-new\"".to_string()),
+        });
+        apply_tool_check_result(&mut record, &update, now);
+        assert_eq!(record.etag.as_deref(), Some("\"etag-new\""));
+        assert_eq!(record.last_checked_at.as_deref(), Some(prev_checked));
+
+        // NotModified keeps existing etag and advances last_checked_at.
+        apply_tool_check_result(&mut record, &CheckResult::NotModified, now);
+        assert_eq!(record.etag.as_deref(), Some("\"etag-new\""));
+        assert_eq!(record.last_checked_at.as_deref(), Some(now));
+
+        // UpToDate keeps existing etag and advances last_checked_at.
+        let later = "2026-12-20T12:00:00Z";
+        apply_tool_check_result(
+            &mut record,
+            &CheckResult::UpToDate {
+                version: "2026.12.01".to_string(),
+            },
+            later,
+        );
+        assert_eq!(record.etag.as_deref(), Some("\"etag-new\""));
+        assert_eq!(record.last_checked_at.as_deref(), Some(later));
     }
 }

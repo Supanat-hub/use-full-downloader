@@ -479,7 +479,10 @@
                   aria-hidden="true"
                 ></span>
                 <span class="tool-name">{entry.label}</span>
-                <span class="badge" data-state={entry.item.path ? "ok" : undefined}>
+                <span
+                  class="badge"
+                  data-state={entry.satisfied ? "ok" : entry.item.path ? "warn" : undefined}
+                >
                   {entry.item.path
                     ? sourceLabel(entry.item.source)
                     : entry.satisfied
@@ -578,7 +581,7 @@
                     : "ติดตั้ง"}
               </button>
 
-              {#if entry.id === "yt_dlp" && entry.item.has_rollback}
+              {#if entry.item.source === "managed" && entry.item.has_rollback}
                 <button
                   type="button"
                   class="btn btn-ghost"
