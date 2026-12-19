@@ -9,12 +9,14 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration as StdDuration, Instant};
 use tokio::io::AsyncWriteExt;
 
 const USER_AGENT_VALUE: &str = "use-full-downloader/3.0";
 const GITHUB_ACCEPT_VALUE: &str = "application/vnd.github+json";
 const SMOKE_CHECK_TIMEOUT: StdDuration = StdDuration::from_secs(10);
+const SMOKE_PIPE_READ_TIMEOUT: StdDuration = StdDuration::from_millis(500);
 const UPDATE_CHECK_INTERVAL_HOURS: i64 = 24;
 
 #[cfg(windows)]
@@ -27,6 +29,7 @@ pub struct UpdateCandidate {
     pub channel: Option<String>,
     pub asset_name: String,
     pub asset_url: String,
+    pub asset_size: Option<u64>,
     pub checksum_url: Option<String>,
     pub api_digest_sha256: Option<String>,
     pub etag: Option<String>,
@@ -60,6 +63,7 @@ struct GitHubRelease {
 struct GitHubAsset {
     name: String,
     browser_download_url: String,
+    size: Option<u64>,
     digest: Option<String>,
 }
 
@@ -266,6 +270,7 @@ pub async fn check_github_release(
         channel: channel_label,
         asset_name: asset.name.clone(),
         asset_url: asset.browser_download_url.clone(),
+        asset_size: asset.size,
         checksum_url: checksum_asset.map(|a| a.browser_download_url.clone()),
         api_digest_sha256: parse_api_digest(asset.digest.as_deref()),
         etag,
@@ -372,19 +377,21 @@ pub fn default_smoke_check(path: &Path) -> Result<String, ToolError> {
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let stdout_thread = std::thread::spawn(move || {
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut pipe) = stdout_pipe {
             let _ = pipe.read_to_end(&mut buf);
         }
-        buf
+        let _ = stdout_tx.send(buf);
     });
-    let stderr_thread = std::thread::spawn(move || {
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut pipe) = stderr_pipe {
             let _ = pipe.read_to_end(&mut buf);
         }
-        buf
+        let _ = stderr_tx.send(buf);
     });
 
     let deadline = Instant::now() + SMOKE_CHECK_TIMEOUT;
@@ -395,8 +402,6 @@ pub fn default_smoke_check(path: &Path) -> Result<String, ToolError> {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = stdout_thread.join();
-                    let _ = stderr_thread.join();
                     return Err(ToolError::SmokeTestFailed(format!(
                         "Smoke check timed out after {}s for {}",
                         SMOKE_CHECK_TIMEOUT.as_secs(),
@@ -408,8 +413,6 @@ pub fn default_smoke_check(path: &Path) -> Result<String, ToolError> {
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = stdout_thread.join();
-                let _ = stderr_thread.join();
                 return Err(ToolError::SmokeTestFailed(format!(
                     "Failed waiting for {}: {err}",
                     path.display()
@@ -418,8 +421,15 @@ pub fn default_smoke_check(path: &Path) -> Result<String, ToolError> {
         }
     };
 
-    let stdout = String::from_utf8_lossy(&stdout_thread.join().unwrap_or_default()).into_owned();
-    let stderr = String::from_utf8_lossy(&stderr_thread.join().unwrap_or_default()).into_owned();
+    let pipe_deadline = Instant::now() + SMOKE_PIPE_READ_TIMEOUT;
+    let stdout_bytes = stdout_rx
+        .recv_timeout(pipe_deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or_default();
+    let stderr_bytes = stderr_rx
+        .recv_timeout(pipe_deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
 
     if !status.success() {
         let detail = first_non_empty_line(&stderr)
@@ -454,13 +464,12 @@ fn prev_exe_name_for(exe_name: &str) -> String {
     }
 }
 
-fn classify_rename_error(err: std::io::Error, path: &Path) -> ToolError {
+fn classify_rename_error_with_context(err: std::io::Error, context: String) -> ToolError {
     #[cfg(windows)]
     if matches!(err.raw_os_error(), Some(32 | 33 | 5)) {
-        return ToolError::TargetLocked(format!("{}: {err}", path.display()));
+        return ToolError::TargetLocked(format!("{context}: {err}"));
     }
-    let _ = path;
-    ToolError::Io(err)
+    ToolError::Io(std::io::Error::new(err.kind(), format!("{context}: {err}")))
 }
 
 /// Runs `smoke_check` on `staging_file`, moves the current binary to `<stem>.prev.<ext>`,
@@ -494,28 +503,62 @@ pub fn atomic_swap_binary(
 
     if target.exists() {
         if prev.exists() {
-            std::fs::rename(&prev, &prev_backup)
-                .map_err(|err| classify_rename_error(err, &prev))?;
+            std::fs::rename(&prev, &prev_backup).map_err(|err| {
+                classify_rename_error_with_context(
+                    err,
+                    format!("{} -> {}", prev.display(), prev_backup.display()),
+                )
+            })?;
             moved_prev_to_backup = true;
         }
 
         if let Err(err) = std::fs::rename(&target, &prev) {
+            let mut context = format!("{} -> {}", target.display(), prev.display());
             if moved_prev_to_backup {
-                let _ = std::fs::rename(&prev_backup, &prev);
+                if let Err(restore_err) = std::fs::rename(&prev_backup, &prev) {
+                    context.push_str(&format!(
+                        " (rollback error: failed to restore {} -> {}: {restore_err})",
+                        prev_backup.display(),
+                        prev.display()
+                    ));
+                }
             }
-            return Err(classify_rename_error(err, &target));
+            return Err(classify_rename_error_with_context(err, context));
         }
         moved_target_to_prev = true;
     }
 
     if let Err(err) = std::fs::rename(staging_file, &target) {
+        let mut rollback_notes = Vec::new();
         if moved_target_to_prev {
-            let _ = std::fs::rename(&prev, &target);
+            if let Err(restore_err) = std::fs::rename(&prev, &target) {
+                rollback_notes.push(format!(
+                    "failed to restore {} -> {}: {restore_err}",
+                    prev.display(),
+                    target.display()
+                ));
+            }
         }
         if moved_prev_to_backup {
-            let _ = std::fs::rename(&prev_backup, &prev);
+            if let Err(restore_err) = std::fs::rename(&prev_backup, &prev) {
+                rollback_notes.push(format!(
+                    "failed to restore {} -> {}: {restore_err}",
+                    prev_backup.display(),
+                    prev.display()
+                ));
+            }
         }
-        return Err(classify_rename_error(err, staging_file));
+        let context = if rollback_notes.is_empty() {
+            format!("{} -> {}", staging_file.display(), target.display())
+        } else {
+            format!(
+                "{} -> {} (rollback errors: {})",
+                staging_file.display(),
+                target.display(),
+                rollback_notes.join("; ")
+            )
+        };
+        return Err(classify_rename_error_with_context(err, context));
     }
 
     if moved_prev_to_backup {
@@ -535,7 +578,12 @@ pub fn rollback_binary(bin_dir: &Path, exe_name: &str) -> Result<PathBuf, ToolEr
             prev.display()
         )));
     }
-    std::fs::rename(&prev, &target).map_err(|err| classify_rename_error(err, &target))?;
+    std::fs::rename(&prev, &target).map_err(|err| {
+        classify_rename_error_with_context(
+            err,
+            format!("{} -> {}", prev.display(), target.display()),
+        )
+    })?;
     Ok(target)
 }
 
@@ -545,18 +593,37 @@ fn extract_named_binaries(
     target_names: &[&str],
     require_bin_or_root: bool,
 ) -> Result<BTreeMap<String, PathBuf>, ToolError> {
+    struct CleanupGuard {
+        paths: Vec<PathBuf>,
+        disarmed: bool,
+    }
+
+    impl Drop for CleanupGuard {
+        fn drop(&mut self) {
+            if !self.disarmed {
+                for path in &self.paths {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+    }
+
     let file = std::fs::File::open(zip_path)?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|err| ToolError::InvalidArchive(format!("Failed to read zip archive: {err}")))?;
 
     std::fs::create_dir_all(staging_dir)?;
 
+    let mut cleanup = CleanupGuard {
+        paths: Vec::new(),
+        disarmed: false,
+    };
     let mut extracted: BTreeMap<String, PathBuf> = BTreeMap::new();
     for idx in 0..archive.len() {
         let mut entry = archive
             .by_index(idx)
             .map_err(|err| ToolError::InvalidArchive(format!("Corrupt zip entry: {err}")))?;
-        if entry.is_dir() {
+        if !entry.is_file() {
             continue;
         }
         let Some(safe_path) = entry.enclosed_name() else {
@@ -589,15 +656,11 @@ fn extract_named_binaries(
         }
 
         let dest = staging_dir.join(target_name);
+        cleanup.paths.push(dest.clone());
         let mut out = std::fs::File::create(&dest)?;
-        if let Err(err) = std::io::copy(&mut entry, &mut out) {
-            drop(out);
-            let _ = std::fs::remove_file(&dest);
-            for path in extracted.values() {
-                let _ = std::fs::remove_file(path);
-            }
-            return Err(err.into());
-        }
+        let copy_res = std::io::copy(&mut entry, &mut out);
+        drop(out);
+        copy_res?;
         extracted.insert(target_name.to_string(), dest);
 
         if extracted.len() == target_names.len() {
@@ -606,9 +669,6 @@ fn extract_named_binaries(
     }
 
     if extracted.len() != target_names.len() {
-        for path in extracted.values() {
-            let _ = std::fs::remove_file(path);
-        }
         let missing: Vec<&str> = target_names
             .iter()
             .copied()
@@ -620,6 +680,7 @@ fn extract_named_binaries(
         )));
     }
 
+    cleanup.disarmed = true;
     Ok(extracted)
 }
 
@@ -853,8 +914,8 @@ DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD  deno-x86_64-pc
         {
             let err = result.unwrap_err();
             assert!(
-                matches!(err, ToolError::TargetLocked(_) | ToolError::Io(_)),
-                "expected TargetLocked or Io, got {err:?}"
+                matches!(err, ToolError::TargetLocked(_)),
+                "expected TargetLocked, got {err:?}"
             );
             drop(_lock);
             assert_eq!(std::fs::read(&current).unwrap(), b"original-running");
@@ -898,15 +959,55 @@ DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD  deno-x86_64-pc
         })
         .unwrap_err();
 
-        assert!(
-            matches!(err, ToolError::TargetLocked(_) | ToolError::Io(_)),
-            "expected TargetLocked or Io, got {err:?}"
-        );
+        match err {
+            ToolError::TargetLocked(msg) => {
+                assert!(
+                    msg.contains(&staging.display().to_string()),
+                    "expected staging path in error: {msg}"
+                );
+                assert!(
+                    msg.contains(&current.display().to_string()),
+                    "expected target path in error: {msg}"
+                );
+            }
+            other => panic!("expected TargetLocked, got {other:?}"),
+        }
         drop(_staging_lock);
         assert_eq!(std::fs::read(&current).unwrap(), b"original-v1");
         assert_eq!(std::fs::read(&prev).unwrap(), b"backup-v0");
         assert!(staging.exists());
         assert!(!bin_dir.join("yt-dlp.prev.exe.bak").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rollback_binary_locked_target_preserves_prev() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let current = bin_dir.join("yt-dlp.exe");
+        let prev = bin_dir.join("yt-dlp.prev.exe");
+        std::fs::write(&current, b"running-new-binary").unwrap();
+        std::fs::write(&prev, b"known-good-binary").unwrap();
+
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&current)
+            .unwrap();
+
+        let err = rollback_binary(&bin_dir, "yt-dlp.exe").unwrap_err();
+        assert!(
+            matches!(err, ToolError::TargetLocked(_)),
+            "expected TargetLocked, got {err:?}"
+        );
+        drop(_lock);
+        assert_eq!(std::fs::read(&current).unwrap(), b"running-new-binary");
+        assert_eq!(std::fs::read(&prev).unwrap(), b"known-good-binary");
     }
 
     #[test]
@@ -1028,6 +1129,7 @@ DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD  deno-x86_64-pc
                 {
                     "name": "yt-dlp.exe",
                     "browser_download_url": "https://example.invalid/yt-dlp.exe",
+                    "size": 17_891_234u64,
                     "digest": format!("sha256:{}", "a".repeat(64))
                 },
                 {
@@ -1087,6 +1189,7 @@ DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD  deno-x86_64-pc
                 channel: Some("nightly".to_string()),
                 asset_name: "yt-dlp.exe".to_string(),
                 asset_url: "https://example.invalid/yt-dlp.exe".to_string(),
+                asset_size: Some(17_891_234),
                 checksum_url: Some("https://example.invalid/SHA2-256SUMS".to_string()),
                 api_digest_sha256: Some("a".repeat(64)),
                 etag: Some("\"etag-new\"".to_string()),
@@ -1099,11 +1202,13 @@ DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD  deno-x86_64-pc
             "assets": [
                 {
                     "name": "ffmpeg-master-latest-win64-gpl-shared.zip",
-                    "browser_download_url": "https://example.invalid/shared.zip"
+                    "browser_download_url": "https://example.invalid/shared.zip",
+                    "size": 100u64
                 },
                 {
                     "name": "ffmpeg-master-latest-win64-gpl.zip",
-                    "browser_download_url": "https://example.invalid/static.zip"
+                    "browser_download_url": "https://example.invalid/static.zip",
+                    "size": 123_456_789u64
                 }
             ]
         })
@@ -1129,10 +1234,80 @@ DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD  deno-x86_64-pc
             CheckResult::UpdateAvailable(c) => {
                 assert_eq!(c.asset_name, "ffmpeg-master-latest-win64-gpl.zip");
                 assert_eq!(c.asset_url, "https://example.invalid/static.zip");
+                assert_eq!(c.asset_size, Some(123_456_789));
                 assert_eq!(c.api_digest_sha256, None);
             }
             other => panic!("expected UpdateAvailable, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn check_github_release_handles_btbn_latest_published_at_and_asset_size() {
+        let client = reqwest::Client::new();
+        let body = serde_json::json!({
+            "tag_name": "latest",
+            "published_at": "2025-02-10T12:34:56Z",
+            "assets": [
+                {
+                    "name": "ffmpeg-master-latest-win64-gpl.zip",
+                    "browser_download_url": "https://example.invalid/static.zip",
+                    "size": 98_765_432u64
+                }
+            ]
+        })
+        .to_string();
+
+        // Different published_at reports UpdateAvailable with published_at as version and parsed asset_size
+        let (url, handle) = spawn_one_shot_server(
+            "HTTP/1.1 200 OK",
+            "Content-Type: application/json\r\n",
+            body.clone(),
+        )
+        .await;
+        let res = check_github_release(
+            &client,
+            &url,
+            ToolId::Ffmpeg,
+            YtDlpChannel::Stable,
+            Some("2025-02-09T00:00:00Z"),
+            None,
+        )
+        .await
+        .unwrap();
+        handle.await.unwrap();
+        match res {
+            CheckResult::UpdateAvailable(c) => {
+                assert_eq!(c.version, "2025-02-10T12:34:56Z");
+                assert_eq!(c.asset_size, Some(98_765_432));
+                assert_eq!(c.api_digest_sha256, None);
+            }
+            other => panic!("expected UpdateAvailable, got {other:?}"),
+        }
+
+        // Same published_at reports UpToDate
+        let (url, handle) = spawn_one_shot_server(
+            "HTTP/1.1 200 OK",
+            "Content-Type: application/json\r\n",
+            body,
+        )
+        .await;
+        let res = check_github_release(
+            &client,
+            &url,
+            ToolId::Ffmpeg,
+            YtDlpChannel::Stable,
+            Some("2025-02-10T12:34:56Z"),
+            None,
+        )
+        .await
+        .unwrap();
+        handle.await.unwrap();
+        assert_eq!(
+            res,
+            CheckResult::UpToDate {
+                version: "2025-02-10T12:34:56Z".to_string()
+            }
+        );
     }
 
     #[tokio::test]
@@ -1174,6 +1349,44 @@ DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD  deno-x86_64-pc
         err_handle.await.unwrap();
         assert!(matches!(err, ToolError::Http(_)));
         assert!(!err_staging.exists());
+
+        // Truncated mid-stream response deletes partially written staging file
+        let partial_staging = dir.path().join(".staging").join("partial.bin");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let trunc_handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await.unwrap();
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n0123456789",
+                )
+                .await
+                .unwrap();
+            socket.flush().await.unwrap();
+            drop(socket);
+        });
+        let partial_url = format!("http://{addr}");
+        let partial_seen = std::sync::Mutex::new(Vec::<u64>::new());
+        let err = download_to_staging(
+            &client,
+            &partial_url,
+            &partial_staging,
+            ToolId::Deno,
+            |p| {
+                partial_seen.lock().unwrap().push(p.downloaded);
+            },
+        )
+        .await
+        .unwrap_err();
+        trunc_handle.await.unwrap();
+        assert!(matches!(err, ToolError::Http(_)));
+        assert!(
+            partial_seen.lock().unwrap().iter().any(|&n| n > 0),
+            "expected partial chunk to be written before truncation"
+        );
+        assert!(!partial_staging.exists());
     }
 
     #[test]
