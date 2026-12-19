@@ -43,10 +43,10 @@ pub fn managed_bin_dir() -> PathBuf {
 
 /// Returns the manifest file path inside `bin_dir`.
 pub fn manifest_path(bin_dir: &Path) -> PathBuf {
-    bin_dir.join("manifest.json")
+    bin_dir.join("tools-manifest.json")
 }
 
-/// Loads `manifest.json` from `bin_dir`, falling back to default manifest if missing or corrupt.
+/// Loads `tools-manifest.json` from `bin_dir`, falling back to default manifest if missing or corrupt.
 pub fn load_manifest(bin_dir: &Path) -> ToolsManifest {
     let path = manifest_path(bin_dir);
     let Ok(contents) = std::fs::read_to_string(&path) else {
@@ -61,14 +61,14 @@ pub fn load_manifest(bin_dir: &Path) -> ToolsManifest {
     parsed
 }
 
-/// Atomically writes `manifest.json` inside `bin_dir` via a sibling `.tmp` file.
+/// Atomically writes `tools-manifest.json` inside `bin_dir` via a sibling `.tmp` file.
 pub fn save_manifest_atomic(bin_dir: &Path, manifest: &ToolsManifest) -> Result<(), ToolError> {
     if !bin_dir.as_os_str().is_empty() {
         std::fs::create_dir_all(bin_dir)?;
     }
 
     let path = manifest_path(bin_dir);
-    let tmp_path = bin_dir.join("manifest.json.tmp");
+    let tmp_path = bin_dir.join("tools-manifest.json.tmp");
     let json = serde_json::to_string_pretty(manifest)?;
 
     let write_res = (|| -> std::io::Result<()> {
@@ -131,10 +131,10 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(entries, vec!["manifest.json".to_string()]);
+        assert_eq!(entries, vec!["tools-manifest.json".to_string()]);
 
         // Corrupt JSON falls back to default schema_version == 1.
-        std::fs::write(bin_dir.join("manifest.json"), "{ not valid json !!!").unwrap();
+        std::fs::write(bin_dir.join("tools-manifest.json"), "{ not valid json !!!").unwrap();
         let fallback = load_manifest(&bin_dir);
         assert_eq!(fallback.schema_version, 1);
         assert!(fallback.tools.is_empty());
