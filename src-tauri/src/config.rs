@@ -109,10 +109,10 @@ fn default_output_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("Downloads"))
 }
 
-/// Returns the default configuration file path (`%APPDATA%\use-full-downloader\config.toml` on Windows via `ProjectDirs`).
+/// Returns the default configuration file path (`%APPDATA%\use-full-downloader\config.toml` on Windows via `BaseDirs`).
 pub fn default_config_path() -> PathBuf {
-    directories::ProjectDirs::from("", "", "use-full-downloader")
-        .map(|dirs| dirs.config_dir().join("config.toml"))
+    directories::BaseDirs::new()
+        .map(|d| d.config_dir().join("use-full-downloader").join("config.toml"))
         .unwrap_or_else(|| PathBuf::from("config.toml"))
 }
 
@@ -277,5 +277,15 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["config.toml".to_string()]);
+    }
+
+    #[test]
+    fn default_config_path_ends_with_app_dir_and_config_toml() {
+        let path = default_config_path();
+        assert_eq!(path.file_name(), Some(std::ffi::OsStr::new("config.toml")));
+        assert_eq!(
+            path.parent().and_then(|p| p.file_name()),
+            Some(std::ffi::OsStr::new("use-full-downloader"))
+        );
     }
 }
