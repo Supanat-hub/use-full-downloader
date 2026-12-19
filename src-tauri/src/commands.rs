@@ -396,6 +396,8 @@ async fn install_or_update_tool_impl<R: Runtime>(
         None
     };
 
+    ensure_tool_mutation_allowed(tool_id, state.scheduler.has_active_jobs())?;
+
     let _ = app.emit(
         TOOL_UPDATE_PROGRESS_EVENT,
         UpdateProgress {
@@ -446,12 +448,21 @@ async fn install_or_update_tool_impl<R: Runtime>(
                     |_| Ok(String::new()),
                 ) {
                     if ffmpeg_had_prev {
-                        let _ = rollback_binary(&bin_dir, ToolId::Ffmpeg.exe_name());
-                        emit_rollback_notice(
-                            &app_for_notice,
-                            ToolId::Ffmpeg,
-                            format!("Rolled back ffmpeg after ffprobe swap failed: {err}"),
-                        );
+                        match rollback_binary(&bin_dir, ToolId::Ffmpeg.exe_name()) {
+                            Ok(_) => {
+                                emit_rollback_notice(
+                                    &app_for_notice,
+                                    ToolId::Ffmpeg,
+                                    format!("Rolled back ffmpeg after ffprobe swap failed: {err}"),
+                                );
+                                return Err(err.to_string());
+                            }
+                            Err(rollback_err) => {
+                                return Err(format!(
+                                    "{err} (also failed to roll back ffmpeg: {rollback_err})"
+                                ));
+                            }
+                        }
                     } else {
                         let _ = std::fs::remove_file(bin_dir.join(ToolId::Ffmpeg.exe_name()));
                     }
@@ -532,6 +543,65 @@ pub fn scan_tools(state: State<'_, AppState>) -> ToolSnapshot {
     snapshot_from_state(&state)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ToolCheckPlan<'a> {
+    Skip {
+        cached_version: Option<String>,
+    },
+    Fetch {
+        current_version: Option<&'a str>,
+        prev_etag: Option<&'a str>,
+    },
+}
+
+fn channel_label(channel: &YtDlpChannel) -> &'static str {
+    match channel {
+        YtDlpChannel::Stable => "stable",
+        YtDlpChannel::Nightly => "nightly",
+    }
+}
+
+fn plan_tool_check<'a>(
+    tool_id: ToolId,
+    channel: &YtDlpChannel,
+    record: Option<&'a ToolRecord>,
+    force: bool,
+    now_rfc3339: &str,
+) -> ToolCheckPlan<'a> {
+    let channel_changed = tool_id == ToolId::YtDlp
+        && record
+            .and_then(|r| r.channel.as_deref())
+            .is_some_and(|prev| prev != channel_label(channel));
+
+    if !force
+        && !channel_changed
+        && !should_check_now(
+            record.and_then(|r| r.last_checked_at.as_deref()),
+            now_rfc3339,
+        )
+    {
+        return ToolCheckPlan::Skip {
+            cached_version: record.map(|r| r.version.clone()).filter(|v| !v.is_empty()),
+        };
+    }
+
+    if channel_changed {
+        ToolCheckPlan::Fetch {
+            current_version: None,
+            prev_etag: None,
+        }
+    } else {
+        ToolCheckPlan::Fetch {
+            current_version: record.map(|r| r.version.as_str()).filter(|v| !v.is_empty()),
+            prev_etag: if force {
+                None
+            } else {
+                record.and_then(|r| r.etag.as_deref())
+            },
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn check_tool_updates(
     force: bool,
@@ -556,31 +626,21 @@ pub async fn check_tool_updates(
             .get(tool_id.manifest_key())
             .cloned();
 
-        if !force
-            && !should_check_now(
-                record.as_ref().and_then(|r| r.last_checked_at.as_deref()),
-                &now,
-            )
-        {
-            if let Some(rec) = record.filter(|r| !r.version.is_empty()) {
-                results.push(CheckResult::UpToDate {
-                    version: rec.version,
-                });
-            } else {
-                results.push(CheckResult::NotModified);
-            }
-            continue;
-        }
-
-        let current_version = record
-            .as_ref()
-            .map(|r| r.version.as_str())
-            .filter(|v| !v.is_empty());
-        let prev_etag = if force {
-            None
-        } else {
-            record.as_ref().and_then(|r| r.etag.as_deref())
-        };
+        let (current_version, prev_etag) =
+            match plan_tool_check(tool_id, &channel, record.as_ref(), force, &now) {
+                ToolCheckPlan::Skip { cached_version } => {
+                    if let Some(version) = cached_version {
+                        results.push(CheckResult::UpToDate { version });
+                    } else {
+                        results.push(CheckResult::NotModified);
+                    }
+                    continue;
+                }
+                ToolCheckPlan::Fetch {
+                    current_version,
+                    prev_etag,
+                } => (current_version, prev_etag),
+            };
 
         let result = check_github_release(
             &state.http_client,
@@ -748,7 +808,7 @@ pub async fn get_thumbnail(url: String, state: State<'_, AppState>) -> Result<St
 }
 
 #[tauri::command]
-pub fn enqueue_download(
+pub async fn enqueue_download(
     items: Vec<EnqueueItem>,
     state: State<'_, AppState>,
 ) -> Result<Vec<DownloadJob>, String> {
@@ -897,11 +957,9 @@ pub async fn install_app_update(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    app_updater::install_app_update(
-        &app,
-        state.updater_enabled,
-        state.scheduler.has_active_jobs(),
-    )
+    app_updater::install_app_update(&app, state.updater_enabled, || {
+        state.scheduler.has_active_jobs()
+    })
     .await
 }
 
@@ -955,5 +1013,54 @@ mod tests {
             let _guard = StagingDirGuard(staging.clone());
         }
         assert!(!staging.exists());
+    }
+
+    #[test]
+    fn plan_tool_check_bypasses_throttle_and_clears_etag_on_channel_switch() {
+        let now = "2026-12-19T12:00:00Z";
+        let recent = "2026-12-19T11:00:00Z";
+        let record = ToolRecord {
+            version: "2026.12.01".to_string(),
+            channel: Some("stable".to_string()),
+            sha256: None,
+            source_url: "https://example.invalid/yt-dlp.exe".to_string(),
+            etag: Some("\"etag-stable\"".to_string()),
+            last_checked_at: Some(recent.to_string()),
+            installed_at: Some(recent.to_string()),
+        };
+
+        // Same channel within 24h skips network check.
+        assert_eq!(
+            plan_tool_check(ToolId::YtDlp, &YtDlpChannel::Stable, Some(&record), false, now),
+            ToolCheckPlan::Skip {
+                cached_version: Some("2026.12.01".to_string()),
+            }
+        );
+
+        // Switching stable -> nightly bypasses throttle and clears current_version & prev_etag.
+        assert_eq!(
+            plan_tool_check(ToolId::YtDlp, &YtDlpChannel::Nightly, Some(&record), false, now),
+            ToolCheckPlan::Fetch {
+                current_version: None,
+                prev_etag: None,
+            }
+        );
+
+        // Force on same channel clears prev_etag but keeps current_version.
+        assert_eq!(
+            plan_tool_check(ToolId::YtDlp, &YtDlpChannel::Stable, Some(&record), true, now),
+            ToolCheckPlan::Fetch {
+                current_version: Some("2026.12.01"),
+                prev_etag: None,
+            }
+        );
+
+        // Non-yt-dlp tools ignore channel field.
+        assert_eq!(
+            plan_tool_check(ToolId::Ffmpeg, &YtDlpChannel::Nightly, Some(&record), false, now),
+            ToolCheckPlan::Skip {
+                cached_version: Some("2026.12.01".to_string()),
+            }
+        );
     }
 }

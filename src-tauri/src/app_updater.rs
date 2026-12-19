@@ -78,9 +78,9 @@ pub async fn check_app_update<R: Runtime>(
 pub async fn install_app_update<R: Runtime>(
     app: &AppHandle<R>,
     updater_enabled: bool,
-    has_active_jobs: bool,
+    has_active_jobs: impl Fn() -> bool,
 ) -> Result<(), String> {
-    ensure_can_install_app_update(updater_enabled, has_active_jobs)?;
+    ensure_can_install_app_update(updater_enabled, has_active_jobs())?;
 
     let updater = app
         .updater()
@@ -94,10 +94,14 @@ pub async fn install_app_update<R: Runtime>(
         return Err("No app update is currently available.".to_string());
     };
 
+    ensure_can_install_app_update(updater_enabled, has_active_jobs())?;
+
     update
         .download_and_install(|_, _| {}, || {})
         .await
         .map_err(|e| format!("Failed to download or install app update: {e}"))?;
+
+    ensure_can_install_app_update(updater_enabled, has_active_jobs())?;
 
     app.restart();
 }
