@@ -1,0 +1,52 @@
+{
+  "_type": "playlist",
+  "id": "PL1234567890",
+  "title": "Sample Playlist",
+  "uploader": "Playlist Owner",
+  "extractor": "youtube:tab",
+  "extractor_key": "YoutubeTab",
+  "webpage_url": "https://www.youtube.com/playlist?list=PL1234567890",
+  "playlist_count": 3,
+  "thumbnails": [
+    {
+      "url": "https://i.ytimg.com/vi/aaa111/hqdefault.jpg",
+      "width": 480,
+      "height": 360
+    },
+    {
+      "url": "https://i.ytimg.com/vi/aaa111/maxresdefault.jpg",
+      "width": 1280,
+      "height": 720
+    }
+  ],
+  "entries": [
+    {
+      "id": "aaa111",
+      "title": "First Entry",
+      "url": "https://www.youtube.com/watch?v=aaa111",
+      "uploader": "Author One",
+      "duration": 180.0,
+      "thumbnails": [
+        {
+          "url": "https://i.ytimg.com/vi/aaa111/mqdefault.jpg",
+          "width": 320,
+          "height": 180
+        }
+      ]
+    },
+    {
+      "id": "bbb222",
+      "title": "Second Entry",
+      "url": "https://www.youtube.com/watch?v=bbb222",
+      "channel": "Author Two",
+      "duration": 245,
+      "thumbnail": "https://i.ytimg.com/vi/bbb222/hqdefault.jpg"
+    },
+    {
+      "id": "ccc333",
+      "title": "Third Entry",
+      "url": "https://www.youtube.com/watch?v=ccc333",
+      "duration": null
+    }
+  ]
+}

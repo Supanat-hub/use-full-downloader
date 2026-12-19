@@ -1,0 +1,14 @@
+{
+  "id": "drift001",
+  "title": "Future Schema Video",
+  "uploader": "Future Uploader",
+  "duration": 123.45,
+  "filesize": null,
+  "tbr": "NA",
+  "extractor": "future_site",
+  "webpage_url": "https://example.com/watch?v=drift001",
+  "formats": [],
+  "experimental_future_field": {
+    "a": 1
+  }
+}

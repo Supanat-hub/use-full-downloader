@@ -1,5 +1,6 @@
 pub mod config;
 pub mod tools;
+pub mod ytdlp;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
