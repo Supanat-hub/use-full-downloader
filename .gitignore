@@ -1,40 +1,20 @@
-# Python
-__pycache__/
-*.py[cod]
-*.pyo
-*.pyd
-.Python
-*.egg-info/
+# Dependencies
+node_modules/
+
+# Frontend build output
 dist/
-build/
-*.spec.bak
 
-# PyInstaller output
-dist/
-build/
-*.spec.bak
+# Rust / Tauri build output
+src-tauri/target/
 
-# Downloaded vendor binaries
-vendor/
-
-# Installer output
-installer/Output/
-
-# Virtual env
-.venv/
-venv/
-env/
+# Temp files
+*.tmp
 
 # IDE
 .vscode/settings.json
 .idea/
 *.swp
 *.swo
-
-# Test cache
-.pytest_cache/
-.coverage
-htmlcov/
 
 # OS
 .DS_Store
@@ -43,4 +23,3 @@ desktop.ini
 
 # SDD local scratch workspace
 .superpowers/
-
