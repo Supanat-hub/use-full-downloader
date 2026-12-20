@@ -6,8 +6,9 @@ import {
   formatDuration,
   formatEta,
   formatSpeed,
+  pruneResolvedToolUpdates,
 } from "./format";
-import type { ErrorKind } from "./types";
+import type { CheckResult, ErrorKind } from "./types";
 
 describe("formatBytes", () => {
   it("returns em dash for null, undefined, NaN, or negative values", () => {
@@ -122,5 +123,43 @@ describe("errorRecoveryAction", () => {
     expect(errorRecoveryAction("unsupported_js_runtime_flag")).toBe("update_ytdlp");
     expect(errorRecoveryAction("cancelled")).toBe("none");
     expect(errorRecoveryAction("unknown")).toBe("none");
+  });
+});
+
+describe("pruneResolvedToolUpdates", () => {
+  const sampleUpdate = (tool_id: "yt_dlp" | "ffmpeg" | "ffprobe" | "deno"): CheckResult => ({
+    status: "update_available",
+    tool_id,
+    version: "9.9.9",
+    channel: null,
+    asset_name: "asset.bin",
+    asset_url: "https://example.invalid/asset.bin",
+    asset_size: 123,
+    checksum_url: null,
+    api_digest_sha256: null,
+    etag: null,
+  });
+
+  it("removes only the resolved tool's update_available entry", () => {
+    const updates: CheckResult[] = [
+      sampleUpdate("yt_dlp"),
+      sampleUpdate("deno"),
+      { status: "up_to_date", version: "1.0.0" },
+    ];
+    const pruned = pruneResolvedToolUpdates(updates, "yt_dlp");
+    expect(pruned).toHaveLength(2);
+    expect(pruned.some((u) => u.status === "update_available" && u.tool_id === "yt_dlp")).toBe(false);
+    expect(pruned.some((u) => u.status === "update_available" && u.tool_id === "deno")).toBe(true);
+  });
+
+  it("removes both ffmpeg and ffprobe update_available entries when ffmpeg is updated", () => {
+    const updates: CheckResult[] = [
+      sampleUpdate("ffmpeg"),
+      sampleUpdate("ffprobe"),
+      sampleUpdate("yt_dlp"),
+    ];
+    const pruned = pruneResolvedToolUpdates(updates, "ffmpeg");
+    expect(pruned).toHaveLength(1);
+    expect(pruned[0]).toMatchObject({ status: "update_available", tool_id: "yt_dlp" });
   });
 });

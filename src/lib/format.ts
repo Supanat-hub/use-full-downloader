@@ -1,4 +1,4 @@
-import type { ErrorKind, RecoveryAction } from "./types";
+import type { CheckResult, ErrorKind, RecoveryAction, ToolId } from "./types";
 
 const EM_DASH = "—";
 const BYTE_UNITS = ["B", "KB", "MB", "GB", "TB"] as const;
@@ -100,4 +100,16 @@ export function errorRecoveryAction(kind: ErrorKind): RecoveryAction {
     case "unknown":
       return "none";
   }
+}
+
+export function pruneResolvedToolUpdates(
+  updates: CheckResult[],
+  toolId: ToolId,
+): CheckResult[] {
+  const resolvedIds: ToolId[] =
+    toolId === "ffmpeg" ? ["ffmpeg", "ffprobe"] : [toolId];
+  return updates.filter(
+    (entry) =>
+      !(entry.status === "update_available" && resolvedIds.includes(entry.tool_id)),
+  );
 }

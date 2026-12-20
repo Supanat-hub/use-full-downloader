@@ -1,4 +1,5 @@
 import type { UnlistenFn } from "@tauri-apps/api/event";
+import { pruneResolvedToolUpdates } from "./format";
 import * as ipc from "./ipc";
 import type {
   AppConfig,
@@ -513,10 +514,46 @@ export const appState = {
     toolId: ToolId,
     channel: YtDlpChannel | null = null,
   ): Promise<ToolSnapshot | null> {
+    const hadPrevious = Boolean(
+      tools &&
+        (toolId === "yt_dlp"
+          ? tools.ytdlp.path
+          : toolId === "ffmpeg"
+            ? tools.ffmpeg.path
+            : toolId === "ffprobe"
+              ? tools.ffprobe.path
+              : tools.deno.path),
+    );
     toolBusy = { ...toolBusy, [toolId]: true };
     try {
       const snapshot = await ipc.installOrUpdateTool(toolId, channel);
       tools = snapshot;
+      toolUpdates = pruneResolvedToolUpdates(toolUpdates, toolId);
+      const nextProgress = { ...toolProgress };
+      delete nextProgress[toolId];
+      if (toolId === "ffmpeg") {
+        delete nextProgress.ffprobe;
+      }
+      toolProgress = nextProgress;
+      const installedItem =
+        toolId === "yt_dlp"
+          ? snapshot.ytdlp
+          : toolId === "ffmpeg"
+            ? snapshot.ffmpeg
+            : toolId === "ffprobe"
+              ? snapshot.ffprobe
+              : snapshot.deno;
+      const label =
+        toolId === "yt_dlp"
+          ? "yt-dlp"
+          : toolId === "ffmpeg"
+            ? "ffmpeg / ffprobe"
+            : toolId;
+      const verSuffix = installedItem.version ? ` v${installedItem.version}` : "";
+      notice = {
+        kind: "ok",
+        message: `${hadPrevious ? "อัปเดต" : "ติดตั้ง"} ${label}${verSuffix} เรียบร้อยแล้ว`,
+      };
       return snapshot;
     } catch (err) {
       const nextProgress = { ...toolProgress };

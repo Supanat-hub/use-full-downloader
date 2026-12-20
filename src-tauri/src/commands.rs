@@ -179,15 +179,60 @@ fn ensure_tool_mutation_allowed(tool_id: ToolId, has_active_jobs: bool) -> Resul
     Ok(())
 }
 
+fn parse_powershell_filehash(content: &str, asset_name: &str) -> Option<String> {
+    let mut algorithm: Option<String> = None;
+    let mut hash: Option<String> = None;
+    let mut path_value: Option<String> = None;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let value = value.trim();
+        match key.as_str() {
+            "algorithm" => algorithm = Some(value.to_ascii_uppercase()),
+            "hash" => hash = Some(value.to_ascii_lowercase()),
+            "path" => path_value = Some(value.to_string()),
+            _ => {}
+        }
+    }
+
+    let hash = hash?;
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if let Some(algo) = algorithm {
+        if algo != "SHA256" && algo != "SHA-256" {
+            return None;
+        }
+    }
+    if let Some(path) = path_value {
+        let base = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+        if !base.eq_ignore_ascii_case(asset_name) {
+            return None;
+        }
+    }
+    Some(hash)
+}
+
 fn parse_checksum_for_asset(content: &str, asset_name: &str) -> Option<String> {
     if let Some(exact) = parse_sha256sums(content, asset_name) {
         return Some(exact);
     }
 
+    if let Some(ps_hash) = parse_powershell_filehash(content, asset_name) {
+        return Some(ps_hash);
+    }
+
     // Handle single-asset checksum files (e.g., deno's `.sha256sum`) that contain only a hash.
     let mut non_empty = content
         .lines()
-        .map(str::trim)
+        .map(|l| l.trim().trim_start_matches('\u{feff}'))
         .filter(|l| !l.is_empty() && !l.starts_with('#'));
     let line = non_empty.next()?;
     if non_empty.next().is_some() {
@@ -343,30 +388,54 @@ async fn install_or_update_tool_impl<R: Runtime>(
         },
     );
 
-    let verified_sha256 = if let Some(checksum_url) = candidate.checksum_url.as_deref() {
-        let resp = state
-            .http_client
-            .get(checksum_url)
-            .header(reqwest::header::USER_AGENT, CHECKSUM_USER_AGENT)
-            .send()
-            .await
-            .map_err(|e| format!("Failed to fetch checksum file: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!(
-                "Checksum file request returned HTTP {} for {checksum_url}",
-                resp.status()
-            ));
-        }
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| format!("Failed to read checksum file: {e}"))?;
-        let expected = parse_checksum_for_asset(&body, &candidate.asset_name).ok_or_else(|| {
-            format!(
-                "SHA-256 entry for {} not found in checksum file",
-                candidate.asset_name
-            )
-        })?;
+    let resolved_sha256: Result<Option<String>, String> =
+        if let Some(checksum_url) = candidate.checksum_url.as_deref() {
+            let fetch_and_parse = async {
+                let resp = state
+                    .http_client
+                    .get(checksum_url)
+                    .header(reqwest::header::USER_AGENT, CHECKSUM_USER_AGENT)
+                    .send()
+                    .await
+                    .map_err(|e| format!("Failed to fetch checksum file: {e}"))?;
+                if !resp.status().is_success() {
+                    return Err(format!(
+                        "Checksum file request returned HTTP {} for {checksum_url}",
+                        resp.status()
+                    ));
+                }
+                let body = resp
+                    .text()
+                    .await
+                    .map_err(|e| format!("Failed to read checksum file: {e}"))?;
+                parse_checksum_for_asset(&body, &candidate.asset_name).ok_or_else(|| {
+                    format!(
+                        "SHA-256 entry for {} not found in checksum file",
+                        candidate.asset_name
+                    )
+                })
+            }
+            .await;
+
+            match fetch_and_parse {
+                Ok(expected) => Ok(Some(expected)),
+                Err(checksum_err) => {
+                    if let Some(api_digest) = candidate.api_digest_sha256.as_deref() {
+                        eprintln!(
+                            "Checksum file unavailable for {} ({checksum_err}); falling back to GitHub API digest",
+                            candidate.asset_name
+                        );
+                        Ok(Some(api_digest.to_string()))
+                    } else {
+                        Err(checksum_err)
+                    }
+                }
+            }
+        } else {
+            Ok(candidate.api_digest_sha256.clone())
+        };
+
+    let verified_sha256 = if let Some(expected) = resolved_sha256? {
         let path_clone = download_path.clone();
         let expected_clone = expected.clone();
         tokio::task::spawn_blocking(move || verify_file_sha256(&path_clone, &expected_clone))
@@ -374,14 +443,6 @@ async fn install_or_update_tool_impl<R: Runtime>(
             .map_err(|e| format!("Checksum verification task failed: {e}"))?
             .map_err(|e| e.to_string())?;
         Some(expected)
-    } else if let Some(api_digest) = candidate.api_digest_sha256.as_deref() {
-        let path_clone = download_path.clone();
-        let digest_clone = api_digest.to_string();
-        tokio::task::spawn_blocking(move || verify_file_sha256(&path_clone, &digest_clone))
-            .await
-            .map_err(|e| format!("Checksum verification task failed: {e}"))?
-            .map_err(|e| e.to_string())?;
-        Some(api_digest.to_string())
     } else {
         if let Some(expected_size) = candidate.asset_size {
             let actual_size = std::fs::metadata(&download_path)
@@ -604,10 +665,9 @@ fn plan_tool_check<'a>(
 
 fn apply_tool_check_result(entry: &mut ToolRecord, result: &CheckResult, now_rfc3339: &str) {
     match result {
-        CheckResult::UpdateAvailable(candidate) => {
-            entry.etag = candidate.etag.clone();
-            // Do not advance last_checked_at on UpdateAvailable so pending updates
-            // are not silenced for 24h after restarting the app.
+        CheckResult::UpdateAvailable(_) => {
+            // Do not overwrite etag or advance last_checked_at until the update is actually
+            // installed, so restarting the app won't hit 304 Not Modified and silence it.
         }
         CheckResult::NotModified | CheckResult::UpToDate { .. } => {
             entry.last_checked_at = Some(now_rfc3339.to_string());
@@ -1024,6 +1084,29 @@ mod tests {
     }
 
     #[test]
+    fn parse_checksum_for_asset_parses_powershell_get_filehash_format() {
+        let ps = "\r\nAlgorithm : SHA256\r\nHash      : EFDEB5D780FABA02B4AF2DDDAAAE6B360C188F97F0E43774DF56E0240B7AEADE\r\nPath      : C:\\a\\deno\\deno\\target\\release\\deno-x86_64-pc-windows-msvc.zip\r\n\r\n";
+        assert_eq!(
+            parse_checksum_for_asset(ps, "deno-x86_64-pc-windows-msvc.zip").as_deref(),
+            Some("efdeb5d780faba02b4af2dddaaae6b360c188f97f0e43774df56e0240b7aeade")
+        );
+    }
+
+    #[test]
+    fn parse_checksum_for_asset_rejects_powershell_format_with_wrong_algorithm_or_asset() {
+        let wrong_algo = "\nAlgorithm : SHA1\nHash      : EFDEB5D780FABA02B4AF2DDDAAAE6B360C188F97F0E43774DF56E0240B7AEADE\nPath      : C:\\a\\deno-x86_64-pc-windows-msvc.zip\n";
+        assert_eq!(
+            parse_checksum_for_asset(wrong_algo, "deno-x86_64-pc-windows-msvc.zip"),
+            None
+        );
+        let wrong_asset = "\nAlgorithm : SHA256\nHash      : EFDEB5D780FABA02B4AF2DDDAAAE6B360C188F97F0E43774DF56E0240B7AEADE\nPath      : C:\\a\\other-archive.zip\n";
+        assert_eq!(
+            parse_checksum_for_asset(wrong_asset, "deno-x86_64-pc-windows-msvc.zip"),
+            None
+        );
+    }
+
+    #[test]
     fn detect_image_mime_identifies_common_formats() {
         assert_eq!(detect_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), "image/jpeg");
         assert_eq!(detect_image_mime(&[0x89, 0x50, 0x4E, 0x47, 0x0D]), "image/png");
@@ -1120,12 +1203,12 @@ mod tests {
             etag: Some("\"etag-new\"".to_string()),
         });
         apply_tool_check_result(&mut record, &update, now);
-        assert_eq!(record.etag.as_deref(), Some("\"etag-new\""));
+        assert_eq!(record.etag.as_deref(), Some("\"etag-old\""));
         assert_eq!(record.last_checked_at.as_deref(), Some(prev_checked));
 
         // NotModified keeps existing etag and advances last_checked_at.
         apply_tool_check_result(&mut record, &CheckResult::NotModified, now);
-        assert_eq!(record.etag.as_deref(), Some("\"etag-new\""));
+        assert_eq!(record.etag.as_deref(), Some("\"etag-old\""));
         assert_eq!(record.last_checked_at.as_deref(), Some(now));
 
         // UpToDate keeps existing etag and advances last_checked_at.
@@ -1137,7 +1220,7 @@ mod tests {
             },
             later,
         );
-        assert_eq!(record.etag.as_deref(), Some("\"etag-new\""));
+        assert_eq!(record.etag.as_deref(), Some("\"etag-old\""));
         assert_eq!(record.last_checked_at.as_deref(), Some(later));
     }
 }

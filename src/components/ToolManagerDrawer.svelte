@@ -493,6 +493,8 @@
                   <span class="badge mono-num" data-state="warn">
                     มี v{entry.update.version}
                   </span>
+                {:else if entry.item.path && entry.item.last_checked_at}
+                  <span class="badge" data-state="ok">ล่าสุดแล้ว</span>
                 {/if}
               </div>
 
@@ -569,16 +571,22 @@
             <div class="tool-actions">
               <button
                 type="button"
-                class={entry.update ? "btn btn-primary" : "btn"}
+                class={entry.update || !entry.satisfied
+                  ? "btn btn-primary"
+                  : entry.item.path
+                    ? "btn btn-ghost"
+                    : "btn"}
                 disabled={anyToolBusy || entry.mutationBlockedByJobs}
                 data-state={busy ? "loading" : undefined}
                 onclick={() => handleInstallOrUpdate(entry.id)}
               >
                 {busy
                   ? "กำลังดำเนินการ..."
-                  : entry.item.path
-                    ? "อัปเดต"
-                    : "ติดตั้ง"}
+                  : entry.update
+                    ? `อัปเดตเป็น v${entry.update.version}`
+                    : entry.item.path
+                      ? "ติดตั้งใหม่"
+                      : "ติดตั้ง"}
               </button>
 
               {#if entry.item.source === "managed" && entry.item.has_rollback}

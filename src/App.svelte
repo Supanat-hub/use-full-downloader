@@ -327,7 +327,7 @@
     position: fixed;
     right: var(--space-4);
     bottom: calc(var(--height-status-bar) + var(--space-3));
-    z-index: 30;
+    z-index: 60;
     max-width: min(440px, calc(100vw - var(--space-8)));
     display: flex;
     align-items: center;
