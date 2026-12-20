@@ -1,6 +1,7 @@
 <script lang="ts">
   import { open } from "@tauri-apps/plugin-dialog";
   import { tick } from "svelte";
+  import { isChromiumCookiesBrowser } from "../lib/format";
   import { PRESET_OPTIONS, appState } from "../lib/stores.svelte";
   import type {
     CookiesBrowser,
@@ -339,6 +340,16 @@
               <option value={opt.value}>{opt.label}</option>
             {/each}
           </select>
+          {#if isChromiumCookiesBrowser(cookiesBrowser)}
+            <div class="inline-warn" role="note">
+              <span class="status-dot" data-state="warn" aria-hidden="true"></span>
+              <span>
+                บน Windows เบราว์เซอร์ Chrome, Edge และ Brave จะล็อกไฟล์ Cookies ขณะเปิดอยู่
+                และรุ่นใหม่อาจติด App-Bound Encryption — แนะนำให้ใช้ไฟล์ cookies.txt
+                (Export ด้วยส่วนขยาย Get cookies.txt LOCALLY) หรือใช้ Firefox แทน
+              </span>
+            </div>
+          {/if}
         </div>
 
         <div class="field-group">
@@ -487,6 +498,24 @@
     background: var(--color-paper-2);
     color: var(--color-ink);
     font-size: 12px;
+  }
+
+  .inline-warn {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-2);
+    width: 100%;
+    padding: var(--space-2) var(--space-3);
+    border-left: 2px solid var(--color-warn);
+    background: var(--color-paper-2);
+    color: var(--color-ink);
+    font-size: 11px;
+    line-height: 1.45;
+  }
+
+  .inline-warn .status-dot {
+    margin-top: 4px;
+    flex-shrink: 0;
   }
 
   .field-section {

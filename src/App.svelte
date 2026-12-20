@@ -175,7 +175,10 @@
 
       <main class="workbench-body">
         <div class="pane pane-inspector">
-          <IntakeInspector />
+          <IntakeInspector
+            onOpenCookiesSettings={() => openSettingsDrawer("cookies")}
+            onOpenOutputDirSettings={() => openSettingsDrawer("output_dir")}
+          />
         </div>
         <div class="pane pane-queue">
           <TransferQueue

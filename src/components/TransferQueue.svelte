@@ -1,5 +1,7 @@
 <script lang="ts">
   import {
+    cookieAccessHint,
+    dedupeErrorLines,
     errorKindLabel,
     errorRecoveryAction,
     formatBytes,
@@ -437,6 +439,10 @@
                 {/if}
               </div>
 
+              {#if job.status.kind === "cookie_access_error"}
+                <span class="recovery-hint">{cookieAccessHint(job.status.raw_stderr)}</span>
+              {/if}
+
               <div class="recovery-actions">
                 {#if recovery === "update_ytdlp"}
                   <button
@@ -482,7 +488,7 @@
               {#if job.status.kind === "unknown" || job.status.raw_stderr.trim().length > 0}
                 <details class="stderr-details">
                   <summary class="stderr-summary">รายละเอียดข้อผิดพลาด (stderr)</summary>
-                  <pre class="stderr-box mono-num">{job.status.raw_stderr.trim() || "ไม่มีข้อมูลเพิ่มเติมจาก stderr"}</pre>
+                  <pre class="stderr-box mono-num">{dedupeErrorLines(job.status.raw_stderr) || "ไม่มีข้อมูลเพิ่มเติมจาก stderr"}</pre>
                 </details>
               {/if}
             </div>

@@ -113,3 +113,44 @@ export function pruneResolvedToolUpdates(
       !(entry.status === "update_available" && resolvedIds.includes(entry.tool_id)),
   );
 }
+
+export function isChromiumCookiesBrowser(browser?: string | null): boolean {
+  return browser === "chrome" || browser === "edge" || browser === "brave";
+}
+
+export function cookieAccessHint(detail?: string | null): string {
+  const lower = (detail ?? "").toLowerCase();
+  if (
+    lower.includes("could not copy") ||
+    lower.includes("database is locked") ||
+    lower.includes("lock")
+  ) {
+    return "เบราว์เซอร์สาย Chromium (Chrome, Edge, Brave) บน Windows จะล็อกไฟล์ Cookies ขณะเปิดใช้งาน แนะนำให้ Export ไฟล์ cookies.txt (ด้วยส่วนขยาย Get cookies.txt LOCALLY) หรือเปลี่ยนไปใช้ Firefox หรือปิดเบราว์เซอร์ให้สนิทแล้วลองใหม่";
+  }
+  if (
+    lower.includes("dpapi") ||
+    lower.includes("decrypt") ||
+    lower.includes("app-bound")
+  ) {
+    return "เบราว์เซอร์สาย Chromium รุ่นใหม่บน Windows เข้ารหัส Cookies แบบ App-Bound ทำให้ yt-dlp ถอดรหัสโดยตรงไม่ได้ แนะนำให้ใช้ไฟล์ cookies.txt แทน หรือใช้ Firefox";
+  }
+  return "ไม่สามารถอ่าน Cookies จากเบราว์เซอร์ได้ แนะนำให้ใช้ไฟล์ cookies.txt (Export ด้วยส่วนขยาย Get cookies.txt LOCALLY) หรือใช้ Firefox แทน";
+}
+
+export function dedupeErrorLines(detail?: string | null): string {
+  if (!detail) {
+    return "";
+  }
+  const kept: string[] = [];
+  let prevTrimmed: string | null = null;
+  for (const rawLine of detail.split(/\r?\n/)) {
+    const line = rawLine.trimEnd();
+    const trimmed = line.trim();
+    if (prevTrimmed !== null && trimmed === prevTrimmed) {
+      continue;
+    }
+    kept.push(line);
+    prevTrimmed = trimmed;
+  }
+  return kept.join("\n").trim();
+}

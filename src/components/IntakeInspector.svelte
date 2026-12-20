@@ -1,9 +1,12 @@
 <script lang="ts">
   import { open } from "@tauri-apps/plugin-dialog";
   import {
+    cookieAccessHint,
+    dedupeErrorLines,
     errorKindLabel,
     errorRecoveryAction,
     formatDuration,
+    isChromiumCookiesBrowser,
   } from "../lib/format";
   import {
     PRESET_OPTIONS,
@@ -20,6 +23,13 @@
   } from "../lib/types";
   import PlaylistPicker from "./PlaylistPicker.svelte";
   import StreamMatrix from "./StreamMatrix.svelte";
+
+  interface Props {
+    onOpenCookiesSettings?: () => void;
+    onOpenOutputDirSettings?: () => void;
+  }
+
+  let { onOpenCookiesSettings, onOpenOutputDirSettings }: Props = $props();
 
   const BROWSER_OPTIONS: readonly { value: "" | CookiesBrowser; label: string }[] = [
     { value: "", label: "ไม่ใช้" },
@@ -44,6 +54,7 @@
   let filenameTemplate = $state("%(title)s [%(id)s].%(ext)s");
   let customArgsText = $state("");
   let enqueueBusy = $state(false);
+  let recoveryBusy = $state(false);
 
   let lastConfigSyncKey = "";
   let lastMediaKey = "";
@@ -236,12 +247,89 @@
       }
       return;
     }
-    if (action === "open_cookies" || action === "change_dir") {
-      appState.setDrawer("settings");
+    if (action === "open_cookies") {
+      if (onOpenCookiesSettings) {
+        onOpenCookiesSettings();
+      } else {
+        appState.setDrawer("settings");
+      }
+      return;
+    }
+    if (action === "change_dir") {
+      if (onOpenOutputDirSettings) {
+        onOpenOutputDirSettings();
+      } else {
+        appState.setDrawer("settings");
+      }
       return;
     }
     if (action === "retry" && intake.url.trim()) {
       await appState.fetchMedia(intake.url, intake.includePlaylist);
+    }
+  }
+
+  async function pickCookiesAndRetry(): Promise<void> {
+    if (recoveryBusy || !appState.config) {
+      return;
+    }
+    recoveryBusy = true;
+    try {
+      const picked = await open({
+        multiple: false,
+        directory: false,
+        title: "เลือกไฟล์ cookies.txt",
+        filters: [{ name: "Cookies", extensions: ["txt"] }],
+      });
+      if (typeof picked !== "string" || picked.trim().length === 0) {
+        return;
+      }
+      await appState.saveConfig({
+        ...appState.config,
+        cookies_file: picked,
+        cookies_browser: null,
+      });
+      appState.setNotice({
+        kind: "ok",
+        message: "ตั้งค่าไฟล์ cookies.txt แล้ว กำลังลองดึงข้อมูลใหม่",
+      });
+      if (intake.url.trim()) {
+        await appState.fetchMedia(intake.url, intake.includePlaylist);
+      }
+    } catch (err) {
+      appState.setNotice({
+        kind: "error",
+        message: `เลือกไฟล์ cookies.txt ไม่สำเร็จ: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      recoveryBusy = false;
+    }
+  }
+
+  async function disableCookiesAndRetry(): Promise<void> {
+    if (recoveryBusy || !appState.config) {
+      return;
+    }
+    recoveryBusy = true;
+    try {
+      await appState.saveConfig({
+        ...appState.config,
+        cookies_browser: null,
+        cookies_file: null,
+      });
+      appState.setNotice({
+        kind: "info",
+        message: "ปิดการใช้ Cookies ชั่วคราวแล้ว กำลังลองดึงข้อมูลใหม่",
+      });
+      if (intake.url.trim()) {
+        await appState.fetchMedia(intake.url, intake.includePlaylist);
+      }
+    } catch (err) {
+      appState.setNotice({
+        kind: "error",
+        message: `ปิดการใช้ Cookies ไม่สำเร็จ: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      recoveryBusy = false;
     }
   }
 
@@ -352,15 +440,53 @@
     </div>
   {:else if intake.error}
     {@const action = errorRecoveryAction(intake.error.kind)}
+    {@const cleanDetail = dedupeErrorLines(intake.error.detail)}
     <div class="state-error" role="alert">
       <div class="error-header">
         <span class="status-dot" data-state="error" aria-hidden="true"></span>
         <strong>{errorKindLabel(intake.error.kind)}</strong>
       </div>
-      {#if intake.error.detail}
-        <p class="error-detail mono-num">{intake.error.detail}</p>
+      {#if intake.error.kind === "cookie_access_error"}
+        <p class="error-hint">{cookieAccessHint(intake.error.detail)}</p>
+      {:else if intake.error.kind === "auth_required"}
+        <p class="error-hint">
+          สำหรับ Chrome, Edge และ Brave บน Windows แนะนำให้ใช้ไฟล์ cookies.txt
+          (Export ด้วยส่วนขยาย Get cookies.txt LOCALLY) หรือเลือก Firefox
+        </p>
       {/if}
-      {#if action !== "none"}
+      {#if cleanDetail}
+        <p class="error-detail mono-num">{cleanDetail}</p>
+      {/if}
+      {#if action === "open_cookies"}
+        <div class="error-actions">
+          <button
+            type="button"
+            class="btn btn-primary"
+            disabled={recoveryBusy}
+            data-state={recoveryBusy ? "loading" : undefined}
+            onclick={pickCookiesAndRetry}
+          >
+            เลือกไฟล์ cookies.txt แล้วลองใหม่
+          </button>
+          <button
+            type="button"
+            class="btn"
+            onclick={handleRecoveryAction}
+          >
+            เปิดการตั้งค่า Cookies
+          </button>
+          {#if intake.error.kind === "cookie_access_error" && (appState.config?.cookies_browser || appState.config?.cookies_file)}
+            <button
+              type="button"
+              class="btn btn-ghost"
+              disabled={recoveryBusy}
+              onclick={disableCookiesAndRetry}
+            >
+              ลองใหม่โดยไม่ใช้ Cookies
+            </button>
+          {/if}
+        </div>
+      {:else if action !== "none"}
         <div class="error-actions">
           <button
             type="button"
@@ -608,6 +734,11 @@
                 <option value={opt.value}>{opt.label}</option>
               {/each}
             </select>
+            {#if isChromiumCookiesBrowser(cookiesBrowser)}
+              <span class="field-hint">
+                บน Windows แนะนำใช้ไฟล์ cookies.txt หรือ Firefox แทน (Chrome/Edge/Brave ล็อกไฟล์ขณะเปิด)
+              </span>
+            {/if}
           </div>
 
           <div class="adv-field">
@@ -785,6 +916,12 @@
     font-size: 13px;
   }
 
+  .error-hint {
+    font-size: 12px;
+    color: var(--color-ink);
+    line-height: 1.45;
+  }
+
   .error-detail {
     font-size: 11px;
     color: var(--color-muted);
@@ -797,6 +934,7 @@
   .error-actions {
     margin-top: var(--space-1);
     display: flex;
+    flex-wrap: wrap;
     gap: var(--space-2);
   }
 
@@ -1040,6 +1178,12 @@
     font-size: 12px;
     font-weight: var(--weight-medium);
     color: var(--color-muted);
+  }
+
+  .field-hint {
+    font-size: 11px;
+    color: var(--color-muted);
+    line-height: 1.4;
   }
 
   .checkbox-label {

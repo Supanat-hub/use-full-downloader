@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+  cookieAccessHint,
+  dedupeErrorLines,
   errorKindLabel,
   errorRecoveryAction,
   formatBytes,
   formatDuration,
   formatEta,
   formatSpeed,
+  isChromiumCookiesBrowser,
   pruneResolvedToolUpdates,
 } from "./format";
 import type { CheckResult, ErrorKind } from "./types";
@@ -161,5 +164,77 @@ describe("pruneResolvedToolUpdates", () => {
     const pruned = pruneResolvedToolUpdates(updates, "ffmpeg");
     expect(pruned).toHaveLength(1);
     expect(pruned[0]).toMatchObject({ status: "update_available", tool_id: "yt_dlp" });
+  });
+});
+
+describe("isChromiumCookiesBrowser", () => {
+  it("returns true for chrome, edge, and brave", () => {
+    expect(isChromiumCookiesBrowser("chrome")).toBe(true);
+    expect(isChromiumCookiesBrowser("edge")).toBe(true);
+    expect(isChromiumCookiesBrowser("brave")).toBe(true);
+  });
+
+  it("returns false for firefox, empty string, null, and undefined", () => {
+    expect(isChromiumCookiesBrowser("firefox")).toBe(false);
+    expect(isChromiumCookiesBrowser("")).toBe(false);
+    expect(isChromiumCookiesBrowser(null)).toBe(false);
+    expect(isChromiumCookiesBrowser(undefined)).toBe(false);
+  });
+});
+
+describe("cookieAccessHint", () => {
+  it("explains Chromium lock/copy errors with cookies.txt and Firefox options", () => {
+    const copyHint = cookieAccessHint(
+      "ERROR: Could not copy Chrome cookie database. See https://github.com/yt-dlp/yt-dlp/issues/7271",
+    );
+    expect(copyHint).toContain("Chromium");
+    expect(copyHint).toContain("Windows");
+    expect(copyHint).toContain("cookies.txt");
+    expect(copyHint).toContain("Get cookies.txt LOCALLY");
+    expect(copyHint).toContain("Firefox");
+    expect(copyHint).toContain("ปิดเบราว์เซอร์");
+
+    const lockHint = cookieAccessHint("sqlite3.OperationalError: database is locked");
+    expect(lockHint).toContain("cookies.txt");
+    expect(lockHint).toContain("Firefox");
+  });
+
+  it("explains DPAPI and App-Bound Encryption errors with cookies.txt and Firefox options", () => {
+    const dpapiHint = cookieAccessHint("ERROR: Failed to decrypt with DPAPI");
+    expect(dpapiHint).toContain("App-Bound");
+    expect(dpapiHint).toContain("cookies.txt");
+    expect(dpapiHint).toContain("Firefox");
+
+    const appBoundHint = cookieAccessHint("ERROR: App-Bound encrypted cookie value");
+    expect(appBoundHint).toContain("App-Bound");
+    expect(appBoundHint).toContain("cookies.txt");
+  });
+
+  it("returns a non-empty Thai fallback recommending cookies.txt or Firefox", () => {
+    for (const detail of ["", null, undefined, "ERROR: some generic cookie failure"]) {
+      const hint = cookieAccessHint(detail);
+      expect(hint.trim().length).toBeGreaterThan(0);
+      expect(hint).toContain("cookies.txt");
+      expect(hint).toContain("Firefox");
+    }
+  });
+});
+
+describe("dedupeErrorLines", () => {
+  it("collapses exact consecutive duplicate lines", () => {
+    const line = "ERROR: Could not copy Chrome cookie database. See https://github.com/yt-dlp/yt-dlp/issues/7271";
+    expect(dedupeErrorLines(`${line}\n${line}\r\n`)).toBe(line);
+  });
+
+  it("preserves distinct lines in order and trims outer whitespace", () => {
+    const raw = "\n  line one   \nline two  \nline two\nline one\n  ";
+    expect(dedupeErrorLines(raw)).toBe("line one\nline two\nline one");
+  });
+
+  it("returns empty string for whitespace-only or empty input", () => {
+    expect(dedupeErrorLines("")).toBe("");
+    expect(dedupeErrorLines("   \n\t\r\n  ")).toBe("");
+    expect(dedupeErrorLines(null)).toBe("");
+    expect(dedupeErrorLines(undefined)).toBe("");
   });
 });
