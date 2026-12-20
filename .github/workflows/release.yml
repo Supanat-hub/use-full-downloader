@@ -57,7 +57,7 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "use-full-downloader ${{ github.ref_name }}"
-          releaseBody: "See the assets to download and install this version."
-          releaseDraft: true
+          releaseBody: "use-full-downloader ${{ github.ref_name }} — Tauri v2 + Rust + Svelte 5\n\n- Decoupled sidecar tools (`yt-dlp`, `ffmpeg`/`ffprobe`, `deno`/`node`) with SHA-256 verification, atomic updates, rollback, and Stable/Nightly channels\n- Contract-resilient `yt-dlp` adapter & self-healing error recovery\n- Concurrent in-memory queue with Windows Job Object cleanup & System Tray background mode\n- Signed automatic app updates via `tauri-plugin-updater`\n- Hallmark Utilitarian dual-mode UI (Simple / Advanced) with bundled offline fonts"
+          releaseDraft: false
           prerelease: false
           args: --config src-tauri/tauri.ci.conf.json
