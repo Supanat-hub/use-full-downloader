@@ -44,6 +44,10 @@ pub struct DownloadJob {
     pub speed: Option<f64>,
     pub eta: Option<u64>,
     pub output_path: Option<PathBuf>,
+    #[serde(default)]
+    pub stream_index: u8,
+    #[serde(default)]
+    pub stream_label: Option<String>,
     pub request: DownloadRequest,
 }
 

@@ -172,6 +172,31 @@
       <span class="dir-name mono-num">{outputBasename}</span>
     </button>
 
+    <button
+      type="button"
+      class="status-segment"
+      onclick={() => appState.openOutputFile(outputDir)}
+      disabled={!outputDir}
+      title="เปิดโฟลเดอร์ดาวน์โหลด"
+      aria-label="เปิดโฟลเดอร์ดาวน์โหลด"
+    >
+      <svg
+        width="12"
+        height="12"
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M6 3h7v7" />
+        <path d="M13 3L6.5 9.5" />
+        <path d="M11 9.5v3a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h3" />
+      </svg>
+    </button>
+
     <span class="rule-v" aria-hidden="true"></span>
 
     <button

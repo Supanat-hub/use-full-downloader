@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { extractUrlsFromText } from "../lib/format";
   import { appState } from "../lib/stores.svelte";
   import type { UiMode } from "../lib/types";
 
@@ -35,8 +36,14 @@
         });
         return;
       }
-      appState.setIntakeUrl(text);
-      await appState.fetchMedia(text, false);
+      const urls = extractUrlsFromText(text);
+      if (urls.length >= 2) {
+        await appState.enqueueBatchUrls(urls);
+        return;
+      }
+      const target = urls[0] ?? text;
+      appState.setIntakeUrl(target);
+      await appState.fetchMedia(target, false);
     } catch (err) {
       appState.setNotice({
         kind: "error",
@@ -50,10 +57,14 @@
     if (!text) {
       return;
     }
-    if (/^https?:\/\//i.test(text)) {
+    const urls = extractUrlsFromText(text);
+    if (urls.length >= 2) {
       event.preventDefault();
-      appState.setIntakeUrl(text);
-      void appState.fetchMedia(text, false);
+      void appState.enqueueBatchUrls(urls);
+    } else if (urls.length === 1) {
+      event.preventDefault();
+      appState.setIntakeUrl(urls[0]);
+      void appState.fetchMedia(urls[0], false);
     }
   }
 
@@ -137,14 +148,24 @@
       </button>
     {/if}
 
-    <button
-      type="submit"
-      class="btn"
-      disabled={!urlValue.trim() || isLoading}
-      data-state={isLoading ? "loading" : undefined}
-    >
-      {isLoading ? "กำลังดึง..." : "ดึงข้อมูล"}
-    </button>
+    {#if isLoading}
+      <button
+        type="button"
+        class="btn"
+        onclick={() => appState.cancelFetch()}
+        title="ยกเลิกการดึงข้อมูล"
+      >
+        ยกเลิก
+      </button>
+    {:else}
+      <button
+        type="submit"
+        class="btn"
+        disabled={!urlValue.trim()}
+      >
+        ดึงข้อมูล
+      </button>
+    {/if}
   </form>
 
   <div class="seg-toggle mode-toggle" role="group" aria-label="โหมดการทำงาน">

@@ -7,6 +7,7 @@
     errorRecoveryAction,
     formatDuration,
     isChromiumCookiesBrowser,
+    isValidClipTimestamp,
   } from "../lib/format";
   import {
     PRESET_OPTIONS,
@@ -46,6 +47,11 @@
   let selectedPreset = $state<DefaultPreset>("best_mp4");
   let selectedVideoId = $state<string | null>(null);
   let selectedAudioId = $state<string | null>(null);
+  let containerOverride = $state<string>("");
+  let clipStart = $state("");
+  let clipEnd = $state("");
+  let embedMetadata = $state(false);
+  let sponsorblockRemove = $state(false);
   let selectedPlaylistIds = $state<Set<string>>(new Set());
   let writeSubs = $state(false);
   let subLangs = $state("th,en");
@@ -70,6 +76,8 @@
       cfg.cookies_file,
       cfg.filename_template,
       cfg.custom_ytdlp_args,
+      cfg.embed_metadata,
+      cfg.sponsorblock_remove,
     ]);
     if (key !== lastConfigSyncKey) {
       lastConfigSyncKey = key;
@@ -78,6 +86,8 @@
       cookiesFile = cfg.cookies_file;
       filenameTemplate = cfg.filename_template;
       customArgsText = cfg.custom_ytdlp_args.join("\n");
+      embedMetadata = cfg.embed_metadata;
+      sponsorblockRemove = cfg.sponsorblock_remove;
     }
   });
 
@@ -90,6 +100,9 @@
       lastMediaKey = key;
       selectedVideoId = null;
       selectedAudioId = null;
+      containerOverride = "";
+      clipStart = "";
+      clipEnd = "";
       selectedPlaylistIds = current?.is_playlist
         ? new Set(current.entries.map((entry, index) => playlistEntryKey(entry, index)))
         : new Set();
@@ -113,34 +126,49 @@
     label: string;
     container: string | null;
   } => {
+    const container =
+      uiMode === "advanced" && containerOverride ? containerOverride : null;
     if (uiMode === "advanced" && media && !media.is_playlist) {
       if (selectedVideoFmt && selectedAudioFmt) {
         return {
           expr: `${selectedVideoFmt.format_id}+${selectedAudioFmt.format_id}`,
           label: `${selectedVideoFmt.height ? `${selectedVideoFmt.height}p` : selectedVideoFmt.format_id} + ${selectedAudioFmt.ext.toUpperCase()}`,
-          container: null,
+          container,
         };
       }
       if (selectedVideoFmt) {
         return {
           expr: selectedVideoFmt.format_id,
           label: selectedVideoFmt.label,
-          container: null,
+          container,
         };
       }
       if (selectedAudioFmt) {
         return {
           expr: selectedAudioFmt.format_id,
           label: selectedAudioFmt.label,
-          container: null,
+          container,
         };
       }
     }
     return {
       expr: null,
       label: presetLabel(selectedPreset),
-      container: null,
+      container,
     };
+  });
+
+  const clipValidationError = $derived.by((): string | null => {
+    if (uiMode !== "advanced" || !media || media.is_playlist) {
+      return null;
+    }
+    if (!isValidClipTimestamp(clipStart)) {
+      return "เวลาเริ่มต้นไม่ถูกต้อง (ใช้รูปแบบ 01:20 หรือ 00:01:20)";
+    }
+    if (!isValidClipTimestamp(clipEnd)) {
+      return "เวลาสิ้นสุดไม่ถูกต้อง (ใช้รูปแบบ 03:45 หรือ 00:03:45)";
+    }
+    return null;
   });
 
   const hasAdvancedConfigDiff = $derived.by((): boolean => {
@@ -153,6 +181,8 @@
       (cfg.cookies_browser ?? "") !== cookiesBrowser ||
       (cfg.cookies_file ?? null) !== cookiesFile ||
       cfg.filename_template !== filenameTemplate ||
+      cfg.embed_metadata !== embedMetadata ||
+      cfg.sponsorblock_remove !== sponsorblockRemove ||
       JSON.stringify(cfg.custom_ytdlp_args) !== JSON.stringify(parsedArgs)
     );
   });
@@ -173,6 +203,8 @@
       cookies_browser: cookiesBrowser === "" ? null : cookiesBrowser,
       cookies_file: cookiesFile,
       filename_template: filenameTemplate.trim() || "%(title)s [%(id)s].%(ext)s",
+      embed_metadata: embedMetadata,
+      sponsorblock_remove: sponsorblockRemove,
       custom_ytdlp_args: parseCustomArgs(customArgsText),
     });
   }
@@ -353,10 +385,16 @@
     if (!media || enqueueBusy) {
       return;
     }
+    if (clipValidationError) {
+      appState.setNotice({ kind: "error", message: clipValidationError });
+      return;
+    }
     enqueueBusy = true;
     try {
       await persistAdvancedConfigIfNeeded();
       const chosen = computedFormatExpr;
+      const startTrim = uiMode === "advanced" ? clipStart.trim() : "";
+      const endTrim = uiMode === "advanced" ? clipEnd.trim() : "";
       const item: EnqueueItem = {
         url: media.webpage_url || intake.url,
         title: media.title,
@@ -368,6 +406,14 @@
         playlist_title: null,
         write_subs: uiMode === "advanced" && writeSubs,
         sub_langs: uiMode === "advanced" && writeSubs ? subLangs.trim() || "th,en" : null,
+        clip_start: startTrim || null,
+        clip_end: endTrim || null,
+        embed_metadata:
+          uiMode === "advanced" ? embedMetadata : (appState.config?.embed_metadata ?? false),
+        sponsorblock_remove:
+          uiMode === "advanced"
+            ? sponsorblockRemove
+            : (appState.config?.sponsorblock_remove ?? false),
       };
       await appState.enqueue([item]);
     } catch (err) {
@@ -403,17 +449,27 @@
     try {
       await persistAdvancedConfigIfNeeded();
       const label = presetLabel(selectedPreset);
+      const playlistContainer =
+        uiMode === "advanced" && containerOverride ? containerOverride : null;
       const items: EnqueueItem[] = entries.map((entry) => ({
         url: entry.url,
         title: entry.title,
         format_label: label,
         preset: selectedPreset,
         format_expr: null,
-        container_override: null,
+        container_override: playlistContainer,
         is_playlist_item: true,
         playlist_title: media.title,
         write_subs: uiMode === "advanced" && writeSubs,
         sub_langs: uiMode === "advanced" && writeSubs ? subLangs.trim() || "th,en" : null,
+        clip_start: null,
+        clip_end: null,
+        embed_metadata:
+          uiMode === "advanced" ? embedMetadata : (appState.config?.embed_metadata ?? false),
+        sponsorblock_remove:
+          uiMode === "advanced"
+            ? sponsorblockRemove
+            : (appState.config?.sponsorblock_remove ?? false),
       }));
       await appState.enqueue(items);
     } catch (err) {
@@ -704,6 +760,64 @@
 
         <div class="adv-options-grid">
           <div class="adv-field">
+            <label class="field-label" for="ufd-adv-container">
+              Container ปลายทาง (--merge-output-format)
+            </label>
+            <select
+              id="ufd-adv-container"
+              class="input-field"
+              bind:value={containerOverride}
+            >
+              <option value="">อัตโนมัติ (ตาม Preset)</option>
+              <option value="mp4">MP4</option>
+              <option value="mkv">MKV</option>
+              <option value="webm">WebM</option>
+            </select>
+          </div>
+
+          {#if !media.is_playlist}
+            <div class="adv-field">
+              <span class="field-label">ตัดช่วงเวลา (Clip / Trim)</span>
+              <div class="clip-row">
+                <input
+                  type="text"
+                  class="input-field mono-num"
+                  placeholder="00:00"
+                  bind:value={clipStart}
+                  aria-label="เวลาเริ่มต้น"
+                  data-state={clipStart && !isValidClipTimestamp(clipStart) ? "error" : undefined}
+                />
+                <span class="clip-sep" aria-hidden="true">–</span>
+                <input
+                  type="text"
+                  class="input-field mono-num"
+                  placeholder="01:30"
+                  bind:value={clipEnd}
+                  aria-label="เวลาสิ้นสุด"
+                  data-state={clipEnd && !isValidClipTimestamp(clipEnd) ? "error" : undefined}
+                />
+              </div>
+              {#if clipValidationError}
+                <span class="field-hint field-hint-err">{clipValidationError}</span>
+              {/if}
+            </div>
+          {/if}
+
+          <div class="adv-field">
+            <label class="checkbox-label">
+              <input type="checkbox" bind:checked={embedMetadata} />
+              <span>ฝังปก + Metadata + Chapters</span>
+            </label>
+          </div>
+
+          <div class="adv-field">
+            <label class="checkbox-label">
+              <input type="checkbox" bind:checked={sponsorblockRemove} />
+              <span>ข้ามช่วงโฆษณา (SponsorBlock)</span>
+            </label>
+          </div>
+
+          <div class="adv-field">
             <label class="checkbox-label">
               <input type="checkbox" bind:checked={writeSubs} />
               <span>ดาวน์โหลดคำบรรยาย (Subtitles)</span>
@@ -788,7 +902,7 @@
               id="ufd-adv-args"
               class="input-field mono-num"
               rows="2"
-              placeholder="--no-mtime&#10;--embed-thumbnail"
+              placeholder={`--proxy "http://127.0.0.1:8080"\n--no-mtime`}
               bind:value={customArgsText}
               spellcheck="false"
             ></textarea>
@@ -1200,10 +1314,21 @@
     accent-color: var(--color-accent);
   }
 
-  .file-picker-row {
+  .file-picker-row,
+  .clip-row {
     display: flex;
     align-items: center;
     gap: var(--space-2);
+  }
+
+  .clip-sep {
+    color: var(--color-muted);
+    font-size: 12px;
+    flex-shrink: 0;
+  }
+
+  .field-hint-err {
+    color: var(--color-err);
   }
 
   @media (max-width: 900px) {

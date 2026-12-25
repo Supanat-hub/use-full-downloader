@@ -1,5 +1,8 @@
 use crate::app_updater::{self, AppUpdateInfo};
-use crate::config::{save_config_atomic, AppConfig, CustomToolPaths, DefaultPreset, YtDlpChannel};
+use crate::config::{
+    save_config_atomic, AppConfig, CookiesBrowser, CustomToolPaths, DefaultPreset, YtDlpChannel,
+};
+use crate::queue::win_job::ProcessGuard;
 use crate::queue::{DownloadJob, QueueScheduler, YtDlpResolver};
 use crate::thumbnail::ThumbnailCache;
 use crate::tools::manifest::{save_manifest_atomic, ToolRecord, ToolsManifest};
@@ -11,18 +14,20 @@ use crate::tools::updater::{
 };
 use crate::tools::{ToolError, ToolId, ToolSource};
 use crate::ytdlp::{
-    adapt_media_info, build_fetch_args, classify_stderr, DownloadRequest, ErrorKind, MediaInfo,
+    adapt_media_info, build_fetch_args, classify_stderr, expand_custom_args,
+    format_download_section, normalize_rate_limit, DownloadRequest, ErrorKind, MediaInfo,
 };
 use base64::Engine;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Runtime, State};
+use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tauri_plugin_opener::OpenerExt;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 pub const QUEUE_JOB_UPDATED_EVENT: &str = "queue-job-updated";
@@ -31,10 +36,13 @@ pub const TOOL_ROLLBACK_NOTICE_EVENT: &str = "tool-rollback-notice";
 
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(80);
 const FETCH_MEDIA_TIMEOUT: Duration = Duration::from_secs(90);
-const CHECKSUM_USER_AGENT: &str = "use-full-downloader/3.0";
+const TEST_COOKIES_TIMEOUT: Duration = Duration::from_secs(25);
+const CHECKSUM_USER_AGENT: &str = "use-full-downloader/3.1";
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub type ActiveFetchCancelSlot = Arc<Mutex<Option<(u64, tokio::sync::watch::Sender<bool>)>>>;
 
 pub struct AppState {
     pub config_path: PathBuf,
@@ -46,7 +54,18 @@ pub struct AppState {
     pub http_client: reqwest::Client,
     pub updater_enabled: bool,
     pub is_quitting: AtomicBool,
+    pub notified_tray_hide: AtomicBool,
+    pub active_fetch_cancel: ActiveFetchCancelSlot,
+    pub fetch_seq: AtomicU64,
     pub tool_update_lock: tokio::sync::Mutex<()>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct CookieTestResult {
+    pub ok: bool,
+    pub kind: Option<ErrorKind>,
+    pub message: String,
+    pub detail: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -89,6 +108,14 @@ pub struct EnqueueItem {
     pub playlist_title: Option<String>,
     pub write_subs: bool,
     pub sub_langs: Option<String>,
+    #[serde(default)]
+    pub clip_start: Option<String>,
+    #[serde(default)]
+    pub clip_end: Option<String>,
+    #[serde(default)]
+    pub embed_metadata: bool,
+    #[serde(default)]
+    pub sponsorblock_remove: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -277,10 +304,44 @@ fn snapshot_from_state(state: &AppState) -> ToolSnapshot {
     build_tool_snapshot(&custom, &state.bin_dir, &manifest)
 }
 
-async fn run_fetch_once(
+struct ActiveFetchGuard {
+    slot: ActiveFetchCancelSlot,
+    seq: u64,
+}
+
+impl Drop for ActiveFetchGuard {
+    fn drop(&mut self) {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|(s, _)| *s == self.seq) {
+            *guard = None;
+        }
+    }
+}
+
+async fn wait_for_fetch_cancel(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
+async fn run_fetch_cancellable(
     ytdlp_path: &Path,
     args: &[String],
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    timeout: Duration,
 ) -> Result<(bool, String, String), FetchErrorPayload> {
+    if *cancel_rx.borrow() {
+        return Err(FetchErrorPayload {
+            kind: ErrorKind::Cancelled,
+            detail: "ยกเลิกการดึงข้อมูลแล้ว".to_string(),
+        });
+    }
+
     let mut cmd = Command::new(ytdlp_path);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -290,22 +351,120 @@ async fn run_fetch_once(
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let output = tokio::time::timeout(FETCH_MEDIA_TIMEOUT, cmd.output())
-        .await
-        .map_err(|_| FetchErrorPayload {
-            kind: ErrorKind::NetworkError,
-            detail: format!("yt-dlp metadata fetch timed out after {}s", FETCH_MEDIA_TIMEOUT.as_secs()),
-        })?
-        .map_err(|err| FetchErrorPayload {
-            kind: ErrorKind::Unknown,
-            detail: format!("Failed to launch yt-dlp: {err}"),
-        })?;
+    let mut child = cmd.spawn().map_err(|err| FetchErrorPayload {
+        kind: ErrorKind::Unknown,
+        detail: format!("Failed to launch yt-dlp: {err}"),
+    })?;
 
-    Ok((
-        output.status.success(),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    ))
+    let guard = ProcessGuard::new()
+        .ok()
+        .filter(|g| g.assign_process(&child).is_ok());
+
+    let stdout_task = child.stdout.take().map(|mut stdout| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf).await;
+            buf
+        })
+    });
+    let stderr_task = child.stderr.take().map(|mut stderr| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf).await;
+            buf
+        })
+    });
+
+    enum Outcome {
+        Done(std::io::Result<std::process::ExitStatus>),
+        TimedOut,
+        Cancelled,
+    }
+
+    let outcome = tokio::select! {
+        res = child.wait() => Outcome::Done(res),
+        _ = tokio::time::sleep(timeout) => Outcome::TimedOut,
+        _ = wait_for_fetch_cancel(cancel_rx) => Outcome::Cancelled,
+    };
+
+    match outcome {
+        Outcome::Done(status_res) => {
+            drop(guard);
+            let status = status_res.map_err(|err| FetchErrorPayload {
+                kind: ErrorKind::Unknown,
+                detail: format!("Failed waiting for yt-dlp: {err}"),
+            })?;
+            let stdout = match stdout_task {
+                Some(task) => task.await.unwrap_or_default(),
+                None => Vec::new(),
+            };
+            let stderr = match stderr_task {
+                Some(task) => task.await.unwrap_or_default(),
+                None => Vec::new(),
+            };
+            Ok((
+                status.success(),
+                String::from_utf8_lossy(&stdout).into_owned(),
+                String::from_utf8_lossy(&stderr).into_owned(),
+            ))
+        }
+        Outcome::TimedOut => {
+            drop(guard);
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            if let Some(task) = stdout_task {
+                task.abort();
+            }
+            if let Some(task) = stderr_task {
+                task.abort();
+            }
+            Err(FetchErrorPayload {
+                kind: ErrorKind::NetworkError,
+                detail: format!("yt-dlp metadata fetch timed out after {}s", timeout.as_secs()),
+            })
+        }
+        Outcome::Cancelled => {
+            drop(guard);
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            if let Some(task) = stdout_task {
+                task.abort();
+            }
+            if let Some(task) = stderr_task {
+                task.abort();
+            }
+            Err(FetchErrorPayload {
+                kind: ErrorKind::Cancelled,
+                detail: "ยกเลิกการดึงข้อมูลแล้ว".to_string(),
+            })
+        }
+    }
+}
+
+pub(crate) fn validate_cookies_file_content(path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err("ไม่พบไฟล์ cookies.txt ที่ระบุ".to_string());
+    }
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("ไม่สามารถอ่านไฟล์ cookies.txt ได้: {e}"))?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Err("ไฟล์ cookies.txt ว่างเปล่า".to_string());
+    }
+    let has_header = trimmed.lines().any(|line| {
+        let l = line.trim();
+        l.starts_with("# Netscape HTTP Cookie File") || l.starts_with("# HTTP Cookie File")
+    });
+    let has_cookie_row = trimmed.lines().any(|line| {
+        let l = line.trim();
+        !l.is_empty() && !l.starts_with('#') && l.split('\t').count() >= 7
+    });
+    if !has_header && !has_cookie_row {
+        return Err(
+            "รูปแบบไฟล์ cookies.txt ไม่ถูกต้อง (ต้องเป็นรูปแบบ Netscape คั่นด้วย Tab)".to_string(),
+        );
+    }
+    Ok(())
 }
 
 async fn install_or_update_tool_impl<R: Runtime>(
@@ -584,6 +743,8 @@ pub fn get_config(state: State<'_, AppState>) -> AppConfig {
 pub fn save_config(cfg: AppConfig, state: State<'_, AppState>) -> Result<AppConfig, String> {
     let mut normalized = cfg;
     normalized.max_concurrent = normalized.max_concurrent.clamp(1, 4);
+    expand_custom_args(&normalized.custom_ytdlp_args)?;
+    normalized.rate_limit = normalize_rate_limit(normalized.rate_limit.as_deref())?;
 
     {
         let mut guard = state.config.lock().unwrap_or_else(|e| e.into_inner());
@@ -851,7 +1012,24 @@ pub async fn fetch_media(
         cfg.cookies_file.as_deref(),
     );
 
-    let (ok, stdout, stderr) = run_fetch_once(&ytdlp_path, &args).await?;
+    let seq = state.fetch_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+    {
+        let mut slot = state
+            .active_fetch_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((_, prev_tx)) = slot.replace((seq, cancel_tx)) {
+            prev_tx.send_replace(true);
+        }
+    }
+    let _fetch_guard = ActiveFetchGuard {
+        slot: Arc::clone(&state.active_fetch_cancel),
+        seq,
+    };
+
+    let (ok, stdout, stderr) =
+        run_fetch_cancellable(&ytdlp_path, &args, &mut cancel_rx, FETCH_MEDIA_TIMEOUT).await?;
     let (ok, stdout, stderr) = if !ok
         && classify_stderr(&stderr) == ErrorKind::UnsupportedJsRuntimeFlag
         && js_runtime.is_some()
@@ -865,7 +1043,8 @@ pub async fn fetch_media(
             cfg.cookies_browser,
             cfg.cookies_file.as_deref(),
         );
-        run_fetch_once(&ytdlp_path, &retry_args).await?
+        run_fetch_cancellable(&ytdlp_path, &retry_args, &mut cancel_rx, FETCH_MEDIA_TIMEOUT)
+            .await?
     } else {
         (ok, stdout, stderr)
     };
@@ -882,6 +1061,145 @@ pub async fn fetch_media(
         kind: ErrorKind::ExtractorBroken,
         detail: format!("Failed to parse yt-dlp metadata JSON: {err}"),
     })
+}
+
+#[tauri::command]
+pub fn cancel_fetch(state: State<'_, AppState>) -> bool {
+    let slot = state
+        .active_fetch_cancel
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some((_, tx)) = slot.as_ref() {
+        tx.send_replace(true);
+        true
+    } else {
+        false
+    }
+}
+
+#[tauri::command]
+pub async fn test_cookies(
+    cookies_browser: Option<CookiesBrowser>,
+    cookies_file: Option<PathBuf>,
+    state: State<'_, AppState>,
+) -> Result<CookieTestResult, String> {
+    if cookies_browser.is_none() && cookies_file.is_none() {
+        return Ok(CookieTestResult {
+            ok: false,
+            kind: None,
+            message: "ยังไม่ได้เลือกแหล่ง Cookies".to_string(),
+            detail: String::new(),
+        });
+    }
+
+    if let Some(ref path) = cookies_file {
+        if let Err(msg) = validate_cookies_file_content(path) {
+            return Ok(CookieTestResult {
+                ok: false,
+                kind: Some(ErrorKind::CookieAccessError),
+                message: msg,
+                detail: String::new(),
+            });
+        }
+    }
+
+    let cfg = state
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(ytdlp_path) = resolve_tool(
+        ToolId::YtDlp,
+        &cfg.custom_paths,
+        &state.bin_dir,
+        system_path_lookup,
+    )
+    .map(|r| r.path) else {
+        return Ok(CookieTestResult {
+            ok: false,
+            kind: Some(ErrorKind::Unknown),
+            message: "ไม่พบ yt-dlp สำหรับทดสอบ Cookies".to_string(),
+            detail: String::new(),
+        });
+    };
+
+    let ffmpeg_dir = resolve_ffmpeg_dir(&cfg.custom_paths, &state.bin_dir);
+    let js_runtime = resolve_js_runtime(&cfg.custom_paths, &state.bin_dir, system_path_lookup);
+    let probe_url = "https://www.youtube.com/watch?v=jNQXAC9IVRw";
+    let args = build_fetch_args(
+        probe_url,
+        false,
+        ffmpeg_dir.as_deref(),
+        js_runtime.as_ref(),
+        false,
+        cookies_browser.clone(),
+        cookies_file.as_deref(),
+    );
+
+    let (_tx, mut rx) = tokio::sync::watch::channel(false);
+    let (ok, _stdout, stderr) =
+        match run_fetch_cancellable(&ytdlp_path, &args, &mut rx, TEST_COOKIES_TIMEOUT).await {
+            Ok(res) => res,
+            Err(err) => {
+                return Ok(CookieTestResult {
+                    ok: false,
+                    kind: Some(err.kind),
+                    message: "ทดสอบ Cookies ไม่สำเร็จ".to_string(),
+                    detail: err.detail,
+                });
+            }
+        };
+
+    let (ok, _stdout, stderr) = if !ok
+        && classify_stderr(&stderr) == ErrorKind::UnsupportedJsRuntimeFlag
+        && js_runtime.is_some()
+    {
+        let retry_args = build_fetch_args(
+            probe_url,
+            false,
+            ffmpeg_dir.as_deref(),
+            js_runtime.as_ref(),
+            true,
+            cookies_browser,
+            cookies_file.as_deref(),
+        );
+        match run_fetch_cancellable(&ytdlp_path, &retry_args, &mut rx, TEST_COOKIES_TIMEOUT).await {
+            Ok(res) => res,
+            Err(err) => {
+                return Ok(CookieTestResult {
+                    ok: false,
+                    kind: Some(err.kind),
+                    message: "ทดสอบ Cookies ไม่สำเร็จ".to_string(),
+                    detail: err.detail,
+                });
+            }
+        }
+    } else {
+        (ok, _stdout, stderr)
+    };
+
+    if ok {
+        Ok(CookieTestResult {
+            ok: true,
+            kind: None,
+            message: "อ่าน Cookies สำเร็จและพร้อมใช้งาน".to_string(),
+            detail: String::new(),
+        })
+    } else {
+        let kind = classify_stderr(&stderr);
+        let message = match kind {
+            ErrorKind::CookieAccessError => "อ่าน Cookies จากเบราว์เซอร์ไม่สำเร็จ".to_string(),
+            ErrorKind::AuthRequired => "Cookies อาจหมดอายุหรือไม่สามารถยืนยันตัวตนได้".to_string(),
+            ErrorKind::NetworkError => "เชื่อมต่อเครือข่ายเพื่อทดสอบ Cookies ไม่สำเร็จ".to_string(),
+            _ => "ทดสอบ Cookies ไม่สำเร็จ".to_string(),
+        };
+        Ok(CookieTestResult {
+            ok: false,
+            kind: Some(kind),
+            message,
+            detail: stderr.trim().to_string(),
+        })
+    }
 }
 
 #[tauri::command]
@@ -910,6 +1228,7 @@ pub async fn enqueue_download(
 
     let mut jobs = Vec::with_capacity(items.len());
     for item in items {
+        format_download_section(item.clip_start.as_deref(), item.clip_end.as_deref())?;
         let req = DownloadRequest {
             url: item.url,
             preset: item.preset,
@@ -927,6 +1246,11 @@ pub async fn enqueue_download(
             ffmpeg_dir: ffmpeg_dir.clone(),
             js_runtime: js_runtime.clone(),
             disable_js_runtime_flag: false,
+            clip_start: item.clip_start,
+            clip_end: item.clip_end,
+            embed_metadata: item.embed_metadata,
+            sponsorblock_remove: item.sponsorblock_remove,
+            rate_limit: cfg.rate_limit.clone(),
         };
         jobs.push(state.scheduler.enqueue(item.title, item.format_label, req));
     }
@@ -945,8 +1269,30 @@ pub fn cancel_job(job_id: String, state: State<'_, AppState>) -> bool {
 }
 
 #[tauri::command]
+pub fn remove_job(job_id: String, state: State<'_, AppState>) -> bool {
+    state.scheduler.remove_job(&job_id)
+}
+
+#[tauri::command]
 pub fn clear_finished(state: State<'_, AppState>) {
     state.scheduler.clear_finished();
+}
+
+#[tauri::command]
+pub fn hide_to_tray(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
+}
+
+#[tauri::command]
+pub async fn quit_app(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if state.is_quitting.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    state.scheduler.cancel_all_and_wait().await;
+    app.exit(0);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1222,5 +1568,33 @@ mod tests {
         );
         assert_eq!(record.etag.as_deref(), Some("\"etag-old\""));
         assert_eq!(record.last_checked_at.as_deref(), Some(later));
+    }
+
+    #[test]
+    fn validate_cookies_file_content_checks_existence_and_format() {
+        let dir = TempDir::new().unwrap();
+
+        let missing = dir.path().join("missing.txt");
+        assert!(validate_cookies_file_content(&missing).is_err());
+
+        let empty = dir.path().join("empty.txt");
+        std::fs::write(&empty, "   \n").unwrap();
+        assert!(validate_cookies_file_content(&empty).is_err());
+
+        let invalid = dir.path().join("invalid.txt");
+        std::fs::write(&invalid, "just some random text without tabs").unwrap();
+        assert!(validate_cookies_file_content(&invalid).is_err());
+
+        let valid_header = dir.path().join("header.txt");
+        std::fs::write(&valid_header, "# Netscape HTTP Cookie File\n").unwrap();
+        assert!(validate_cookies_file_content(&valid_header).is_ok());
+
+        let valid_row = dir.path().join("row.txt");
+        std::fs::write(
+            &valid_row,
+            ".youtube.com\tTRUE\t/\tTRUE\t1800000000\tSID\tabcdef\n",
+        )
+        .unwrap();
+        assert!(validate_cookies_file_content(&valid_row).is_ok());
     }
 }

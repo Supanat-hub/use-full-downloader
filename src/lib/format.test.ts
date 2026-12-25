@@ -4,11 +4,13 @@ import {
   dedupeErrorLines,
   errorKindLabel,
   errorRecoveryAction,
+  extractUrlsFromText,
   formatBytes,
   formatDuration,
   formatEta,
   formatSpeed,
   isChromiumCookiesBrowser,
+  isValidClipTimestamp,
   pruneResolvedToolUpdates,
 } from "./format";
 import type { CheckResult, ErrorKind } from "./types";
@@ -236,5 +238,48 @@ describe("dedupeErrorLines", () => {
     expect(dedupeErrorLines("   \n\t\r\n  ")).toBe("");
     expect(dedupeErrorLines(null)).toBe("");
     expect(dedupeErrorLines(undefined)).toBe("");
+  });
+});
+
+describe("extractUrlsFromText", () => {
+  it("extracts unique http/https URLs in order and trims trailing wrapper punctuation", () => {
+    const raw = `
+      https://youtu.be/abc123?t=10
+      Check (https://www.youtube.com/watch?v=xyz&list=PL1), and https://youtu.be/abc123?t=10!
+      <https://example.com/video.mp4>.
+    `;
+    expect(extractUrlsFromText(raw)).toEqual([
+      "https://youtu.be/abc123?t=10",
+      "https://www.youtube.com/watch?v=xyz&list=PL1",
+      "https://example.com/video.mp4",
+    ]);
+  });
+
+  it("returns empty array when no URLs are present", () => {
+    expect(extractUrlsFromText("")).toEqual([]);
+    expect(extractUrlsFromText("hello world ftp://example.com")).toEqual([]);
+    expect(extractUrlsFromText(null)).toEqual([]);
+  });
+});
+
+describe("isValidClipTimestamp", () => {
+  it("treats empty values as valid (optional field)", () => {
+    expect(isValidClipTimestamp("")).toBe(true);
+    expect(isValidClipTimestamp("   ")).toBe(true);
+    expect(isValidClipTimestamp(null)).toBe(true);
+    expect(isValidClipTimestamp(undefined)).toBe(true);
+  });
+
+  it("accepts SS, MM:SS, and HH:MM:SS formats with optional decimal seconds", () => {
+    expect(isValidClipTimestamp("45")).toBe(true);
+    expect(isValidClipTimestamp("01:20")).toBe(true);
+    expect(isValidClipTimestamp("1:02:30.5")).toBe(true);
+  });
+
+  it("rejects negative, alphabetic, or malformed timestamps", () => {
+    expect(isValidClipTimestamp("-10")).toBe(false);
+    expect(isValidClipTimestamp("01:ab")).toBe(false);
+    expect(isValidClipTimestamp("01:02:03:04")).toBe(false);
+    expect(isValidClipTimestamp("01:")).toBe(false);
   });
 });

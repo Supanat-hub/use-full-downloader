@@ -136,10 +136,32 @@ let toolProgress = $state<Partial<Record<ToolId, UpdateProgress>>>({});
 let toolBusy = $state<Partial<Record<ToolId, boolean>>>({});
 let toolInstallingAll = $state<boolean>(false);
 let notice = $state<NoticeBanner | null>(null);
+let closeConfirmOpen = $state<boolean>(false);
 let initializing = $state<boolean>(false);
 
 let fetchSeq = 0;
 let thumbSeq = 0;
+let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearNoticeTimer(): void {
+  if (noticeTimer !== null) {
+    clearTimeout(noticeTimer);
+    noticeTimer = null;
+  }
+}
+
+function setNoticeInternal(next: NoticeBanner | null): void {
+  clearNoticeTimer();
+  notice = next;
+  if (next && (next.kind === "ok" || next.kind === "info")) {
+    noticeTimer = setTimeout(() => {
+      noticeTimer = null;
+      if (notice === next) {
+        notice = null;
+      }
+    }, 4000);
+  }
+}
 
 function clearThumb(): void {
   thumbSeq += 1;
@@ -204,6 +226,9 @@ export const appState = {
   get notice() {
     return notice;
   },
+  get closeConfirmOpen() {
+    return closeConfirmOpen;
+  },
   get initializing() {
     return initializing;
   },
@@ -212,11 +237,39 @@ export const appState = {
   },
 
   setNotice(next: NoticeBanner | null) {
-    notice = next;
+    setNoticeInternal(next);
   },
 
   clearNotice() {
-    notice = null;
+    setNoticeInternal(null);
+  },
+
+  dismissCloseConfirm() {
+    closeConfirmOpen = false;
+  },
+
+  async hideToTray(): Promise<void> {
+    closeConfirmOpen = false;
+    try {
+      await ipc.hideToTray();
+    } catch (err) {
+      setNoticeInternal({
+        kind: "error",
+        message: `พับลง System Tray ไม่สำเร็จ: ${toErrorMessage(err)}`,
+      });
+    }
+  },
+
+  async quitApp(): Promise<void> {
+    closeConfirmOpen = false;
+    try {
+      await ipc.quitApp();
+    } catch (err) {
+      setNoticeInternal({
+        kind: "error",
+        message: `ปิดโปรแกรมไม่สำเร็จ: ${toErrorMessage(err)}`,
+      });
+    }
   },
 
   setDrawer(drawer: DrawerName) {
@@ -276,15 +329,20 @@ export const appState = {
       );
       unlisteners.push(
         await ipc.onToolRollbackNotice((payload) => {
-          notice = {
+          setNoticeInternal({
             kind: "warn",
             message: `ย้อนกลับเวอร์ชันเครื่องมือ (${payload.tool_id}): ${payload.reason}`,
-          };
+          });
         }),
       );
       unlisteners.push(
         await ipc.onAppUpdateAvailable((info) => {
           appUpdate = info;
+        }),
+      );
+      unlisteners.push(
+        await ipc.onCloseConfirmRequested(() => {
+          closeConfirmOpen = true;
         }),
       );
 
@@ -304,15 +362,16 @@ export const appState = {
         unlisten();
       }
       unlisteners.length = 0;
-      notice = {
+      setNoticeInternal({
         kind: "error",
         message: `เริ่มต้นโปรแกรมไม่สำเร็จ: ${toErrorMessage(err)}`,
-      };
+      });
     } finally {
       initializing = false;
     }
 
     return () => {
+      clearNoticeTimer();
       for (const unlisten of unlisteners) {
         unlisten();
       }
@@ -340,10 +399,10 @@ export const appState = {
     try {
       await appState.saveConfig({ ...config, ui_mode: mode });
     } catch (err) {
-      notice = {
+      setNoticeInternal({
         kind: "error",
         message: `บันทึกโหมดการแสดงผลไม่สำเร็จ: ${toErrorMessage(err)}`,
-      };
+      });
     }
   },
 
@@ -355,10 +414,10 @@ export const appState = {
     try {
       await appState.saveConfig({ ...config, theme });
     } catch (err) {
-      notice = {
+      setNoticeInternal({
         kind: "error",
         message: `บันทึกธีมไม่สำเร็จ: ${toErrorMessage(err)}`,
-      };
+      });
     }
   },
 
@@ -392,15 +451,66 @@ export const appState = {
         return null;
       }
       intake.media = null;
-      intake.error = isFetchErrorPayload(err)
-        ? err
-        : { kind: "unknown", detail: toErrorMessage(err) };
+      if (isFetchErrorPayload(err) && err.kind === "cancelled") {
+        intake.error = null;
+        setNoticeInternal({
+          kind: "info",
+          message: "ยกเลิกการดึงข้อมูลแล้ว",
+        });
+      } else {
+        intake.error = isFetchErrorPayload(err)
+          ? err
+          : { kind: "unknown", detail: toErrorMessage(err) };
+      }
       return null;
     } finally {
       if (current === fetchSeq) {
         intake.loading = false;
       }
     }
+  },
+
+  async cancelFetch(): Promise<void> {
+    fetchSeq += 1;
+    intake.loading = false;
+    intake.error = null;
+    try {
+      await ipc.cancelFetch();
+    } catch {
+      // Ignore cancel error if request already finished.
+    }
+    setNoticeInternal({
+      kind: "info",
+      message: "ยกเลิกการดึงข้อมูลแล้ว",
+    });
+  },
+
+  async enqueueBatchUrls(urls: string[]): Promise<DownloadJob[]> {
+    const cleaned = urls.map((u) => u.trim()).filter((u) => u.length > 0);
+    if (cleaned.length === 0) {
+      return [];
+    }
+    const preset = config?.default_preset ?? "best_mp4";
+    const label = presetLabel(preset);
+    const embed_metadata = config?.embed_metadata ?? false;
+    const sponsorblock_remove = config?.sponsorblock_remove ?? false;
+    const items: EnqueueItem[] = cleaned.map((url) => ({
+      url,
+      title: url,
+      format_label: label,
+      preset,
+      format_expr: null,
+      container_override: null,
+      is_playlist_item: false,
+      playlist_title: null,
+      write_subs: false,
+      sub_langs: null,
+      clip_start: null,
+      clip_end: null,
+      embed_metadata,
+      sponsorblock_remove,
+    }));
+    return appState.enqueue(items);
   },
 
   async enqueue(items: EnqueueItem[]): Promise<DownloadJob[]> {
@@ -412,19 +522,19 @@ export const appState = {
       for (let i = jobs.length - 1; i >= 0; i -= 1) {
         queue = upsertJob(queue, jobs[i]);
       }
-      notice = {
+      setNoticeInternal({
         kind: "ok",
         message:
           items.length === 1
             ? `เพิ่มลงคิวแล้ว: ${items[0].title}`
             : `เพิ่มลงคิวแล้ว ${items.length} รายการ`,
-      };
+      });
       return jobs;
     } catch (err) {
-      notice = {
+      setNoticeInternal({
         kind: "error",
         message: `เพิ่มลงคิวไม่สำเร็จ: ${toErrorMessage(err)}`,
-      };
+      });
       return [];
     }
   },
@@ -433,10 +543,26 @@ export const appState = {
     try {
       return await ipc.cancelJob(jobId);
     } catch (err) {
-      notice = {
+      setNoticeInternal({
         kind: "error",
         message: `ยกเลิกงานไม่สำเร็จ: ${toErrorMessage(err)}`,
-      };
+      });
+      return false;
+    }
+  },
+
+  async removeJob(jobId: string): Promise<boolean> {
+    try {
+      const removed = await ipc.removeJob(jobId);
+      if (removed) {
+        queue = queue.filter((item) => item.id !== jobId);
+      }
+      return removed;
+    } catch (err) {
+      setNoticeInternal({
+        kind: "error",
+        message: `ลบรายการออกจากคิวไม่สำเร็จ: ${toErrorMessage(err)}`,
+      });
       return false;
     }
   },
@@ -447,10 +573,10 @@ export const appState = {
       queue = queue.filter(isActiveJob);
       return true;
     } catch (err) {
-      notice = {
+      setNoticeInternal({
         kind: "error",
         message: `ล้างรายการที่เสร็จแล้วไม่สำเร็จ: ${toErrorMessage(err)}`,
-      };
+      });
       return false;
     }
   },
@@ -458,17 +584,17 @@ export const appState = {
   async retryWithYtDlpUpdate(jobId: string): Promise<void> {
     toolBusy = { ...toolBusy, yt_dlp: true };
     try {
-      notice = {
+      setNoticeInternal({
         kind: "info",
         message: "กำลังอัปเดต yt-dlp และลองดาวน์โหลดใหม่อีกครั้ง...",
-      };
+      });
       await ipc.retryWithYtDlpUpdate(jobId);
       tools = await ipc.scanTools();
     } catch (err) {
-      notice = {
+      setNoticeInternal({
         kind: "error",
         message: `อัปเดตและลองใหม่ไม่สำเร็จ: ${toErrorMessage(err)}`,
-      };
+      });
     } finally {
       toolBusy = { ...toolBusy, yt_dlp: false };
     }
@@ -478,10 +604,10 @@ export const appState = {
     try {
       await ipc.openOutputFile(path);
     } catch (err) {
-      notice = {
+      setNoticeInternal({
         kind: "error",
         message: `เปิดไฟล์ไม่สำเร็จ: ${toErrorMessage(err)}`,
-      };
+      });
     }
   },
 
@@ -489,10 +615,10 @@ export const appState = {
     try {
       await ipc.revealInExplorer(path);
     } catch (err) {
-      notice = {
+      setNoticeInternal({
         kind: "error",
         message: `เปิดโฟลเดอร์ไม่สำเร็จ: ${toErrorMessage(err)}`,
-      };
+      });
     }
   },
 
@@ -502,10 +628,10 @@ export const appState = {
       toolUpdates = results;
       return results;
     } catch (err) {
-      notice = {
+      setNoticeInternal({
         kind: "error",
         message: `ตรวจสอบอัปเดตเครื่องมือไม่สำเร็จ: ${toErrorMessage(err)}`,
-      };
+      });
       return null;
     }
   },
@@ -550,10 +676,10 @@ export const appState = {
             ? "ffmpeg / ffprobe"
             : toolId;
       const verSuffix = installedItem.version ? ` v${installedItem.version}` : "";
-      notice = {
+      setNoticeInternal({
         kind: "ok",
         message: `${hadPrevious ? "อัปเดต" : "ติดตั้ง"} ${label}${verSuffix} เรียบร้อยแล้ว`,
-      };
+      });
       return snapshot;
     } catch (err) {
       const nextProgress = { ...toolProgress };
@@ -562,10 +688,10 @@ export const appState = {
         delete nextProgress.ffprobe;
       }
       toolProgress = nextProgress;
-      notice = {
+      setNoticeInternal({
         kind: "error",
         message: `ติดตั้ง/อัปเดต ${toolId} ไม่สำเร็จ: ${toErrorMessage(err)}`,
-      };
+      });
       return null;
     } finally {
       toolBusy = { ...toolBusy, [toolId]: false };
@@ -607,10 +733,10 @@ export const appState = {
       tools = snapshot;
       return snapshot;
     } catch (err) {
-      notice = {
+      setNoticeInternal({
         kind: "error",
         message: `ย้อนกลับเวอร์ชัน ${toolId} ไม่สำเร็จ: ${toErrorMessage(err)}`,
-      };
+      });
       return null;
     } finally {
       toolBusy = { ...toolBusy, [toolId]: false };
@@ -625,10 +751,10 @@ export const appState = {
       appUpdate = info;
       return { ok: true, update: info };
     } catch (err) {
-      notice = {
+      setNoticeInternal({
         kind: "error",
         message: `ตรวจสอบอัปเดตแอปไม่สำเร็จ: ${toErrorMessage(err)}`,
-      };
+      });
       return { ok: false };
     }
   },
@@ -637,10 +763,10 @@ export const appState = {
     try {
       await ipc.installAppUpdate();
     } catch (err) {
-      notice = {
+      setNoticeInternal({
         kind: "error",
         message: `ติดตั้งอัปเดตโปรแกรมไม่สำเร็จ: ${toErrorMessage(err)}`,
-      };
+      });
     }
   },
 };

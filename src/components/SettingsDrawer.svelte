@@ -1,10 +1,13 @@
 <script lang="ts">
   import { open } from "@tauri-apps/plugin-dialog";
   import { tick } from "svelte";
-  import { isChromiumCookiesBrowser } from "../lib/format";
+  import { cookieAccessHint, isChromiumCookiesBrowser } from "../lib/format";
+  import * as ipc from "../lib/ipc";
   import { PRESET_OPTIONS, appState } from "../lib/stores.svelte";
   import type {
+    CloseBehavior,
     CookiesBrowser,
+    CookieTestResult,
     DefaultPreset,
     ThemeMode,
   } from "../lib/types";
@@ -33,6 +36,12 @@
     { value: "dark", label: "Dark" },
   ];
 
+  const CLOSE_BEHAVIOR_OPTIONS: readonly { value: CloseBehavior; label: string }[] = [
+    { value: "hide_to_tray", label: "พับลง Tray" },
+    { value: "ask", label: "ถามยืนยัน" },
+    { value: "quit", label: "ปิดทันที" },
+  ];
+
   const CONCURRENCY_OPTIONS = [1, 2, 3, 4] as const;
   const DEFAULT_TEMPLATE = "%(title)s [%(id)s].%(ext)s";
 
@@ -43,12 +52,19 @@
   let cookiesFile = $state<string | null>(null);
   let filenameTemplate = $state(DEFAULT_TEMPLATE);
   let theme = $state<ThemeMode>("auto");
+  let closeBehavior = $state<CloseBehavior>("hide_to_tray");
+  let notifyOnComplete = $state(true);
+  let embedMetadata = $state(false);
+  let sponsorblockRemove = $state(false);
+  let rateLimit = $state("");
   let customArgsText = $state("");
 
   let saving = $state(false);
   let saveError = $state<string | null>(null);
   let pickingDir = $state(false);
   let pickingCookies = $state(false);
+  let testingCookies = $state(false);
+  let cookieTestResult = $state<CookieTestResult | null>(null);
 
   let outputDirEl = $state<HTMLDivElement | null>(null);
   let outputPickBtnEl = $state<HTMLButtonElement | null>(null);
@@ -69,7 +85,13 @@
     cookiesFile = cfg.cookies_file;
     filenameTemplate = cfg.filename_template || DEFAULT_TEMPLATE;
     theme = cfg.theme;
+    closeBehavior = cfg.close_behavior;
+    notifyOnComplete = cfg.notify_on_complete;
+    embedMetadata = cfg.embed_metadata;
+    sponsorblockRemove = cfg.sponsorblock_remove;
+    rateLimit = cfg.rate_limit ?? "";
     customArgsText = cfg.custom_ytdlp_args.join("\n");
+    cookieTestResult = null;
     saveError = null;
   }
 
@@ -137,6 +159,7 @@
       if (typeof selected === "string" && selected.trim().length > 0) {
         cookiesFile = selected;
         cookiesBrowser = "";
+        cookieTestResult = null;
       }
     } catch (err) {
       saveError = `เลือกไฟล์ cookies.txt ไม่สำเร็จ: ${err instanceof Error ? err.message : String(err)}`;
@@ -147,6 +170,28 @@
 
   function clearCookiesFile(): void {
     cookiesFile = null;
+    cookieTestResult = null;
+  }
+
+  async function handleTestCookies(): Promise<void> {
+    if (testingCookies) {
+      return;
+    }
+    testingCookies = true;
+    cookieTestResult = null;
+    try {
+      const browser = cookiesBrowser === "" ? null : cookiesBrowser;
+      cookieTestResult = await ipc.testCookies(browser, cookiesFile);
+    } catch (err) {
+      cookieTestResult = {
+        ok: false,
+        kind: null,
+        message: "ทดสอบ Cookies ไม่สำเร็จ",
+        detail: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      testingCookies = false;
+    }
   }
 
   async function handleSave(event: SubmitEvent): Promise<void> {
@@ -173,6 +218,11 @@
         cookies_file: cookiesFile,
         filename_template: filenameTemplate.trim() || DEFAULT_TEMPLATE,
         theme,
+        close_behavior: closeBehavior,
+        notify_on_complete: notifyOnComplete,
+        embed_metadata: embedMetadata,
+        sponsorblock_remove: sponsorblockRemove,
+        rate_limit: rateLimit.trim() || null,
         custom_ytdlp_args: parseCustomArgs(customArgsText),
       });
       appState.setNotice({
@@ -317,6 +367,52 @@
         </div>
       </div>
 
+      <!-- Close Behavior & Notification -->
+      <div class="field-group">
+        <span class="field-label">เมื่อปิดหน้าต่างขณะกำลังดาวน์โหลด</span>
+        <div class="seg-toggle" role="group" aria-label="พฤติกรรมเมื่อปิดหน้าต่าง">
+          {#each CLOSE_BEHAVIOR_OPTIONS as opt (opt.value)}
+            <button
+              type="button"
+              aria-pressed={closeBehavior === opt.value}
+              onclick={() => (closeBehavior = opt.value)}
+            >
+              {opt.label}
+            </button>
+          {/each}
+        </div>
+        <label class="checkbox-row">
+          <input type="checkbox" bind:checked={notifyOnComplete} />
+          <span>แจ้งเตือนบนเดสก์ท็อปเมื่อดาวน์โหลดเสร็จ</span>
+        </label>
+      </div>
+
+      <!-- Media Processing Defaults & Rate Limit -->
+      <div class="field-section">
+        <h3 class="section-label">การประมวลผลไฟล์และเครือข่าย</h3>
+        <label class="checkbox-row">
+          <input type="checkbox" bind:checked={embedMetadata} />
+          <span>ฝังปก + Metadata + Chapters อัตโนมัติ</span>
+        </label>
+        <label class="checkbox-row">
+          <input type="checkbox" bind:checked={sponsorblockRemove} />
+          <span>ข้ามช่วงโฆษณาด้วย SponsorBlock</span>
+        </label>
+        <div class="field-group">
+          <label class="field-label" for="ufd-set-rate-limit">
+            จำกัดความเร็วดาวน์โหลด (-r)
+          </label>
+          <input
+            id="ufd-set-rate-limit"
+            type="text"
+            class="input-field mono-num"
+            bind:value={rateLimit}
+            placeholder="เช่น 5M, 10M, 500K (เว้นว่างเพื่อไม่จำกัด)"
+            spellcheck="false"
+          />
+        </div>
+      </div>
+
       <!-- Cookies Section -->
       <div class="field-section" bind:this={cookiesSectionEl}>
         <h3 class="section-label">การยืนยันตัวตน (Cookies)</h3>
@@ -331,6 +427,7 @@
             class="input-field"
             bind:value={cookiesBrowser}
             onchange={() => {
+              cookieTestResult = null;
               if (cookiesBrowser !== "") {
                 cookiesFile = null;
               }
@@ -385,6 +482,36 @@
             การเลือกไฟล์ cookies.txt จะยกเลิกการใช้ Cookies จากเบราว์เซอร์โดยอัตโนมัติ
           </span>
         </div>
+
+        <div class="field-group">
+          <button
+            type="button"
+            class="btn"
+            disabled={testingCookies || (cookiesBrowser === "" && !cookiesFile)}
+            data-state={testingCookies ? "loading" : undefined}
+            onclick={handleTestCookies}
+          >
+            {testingCookies ? "กำลังทดสอบ..." : "ทดสอบ Cookies"}
+          </button>
+          {#if cookieTestResult}
+            <div
+              class={cookieTestResult.ok ? "inline-ok" : "inline-error"}
+              role={cookieTestResult.ok ? "status" : "alert"}
+            >
+              <span
+                class="status-dot"
+                data-state={cookieTestResult.ok ? "ok" : "error"}
+                aria-hidden="true"
+              ></span>
+              <div class="cookie-test-body">
+                <span>{cookieTestResult.message}</span>
+                {#if !cookieTestResult.ok && cookieTestResult.kind === "cookie_access_error"}
+                  <span class="field-hint">{cookieAccessHint(cookieTestResult.detail)}</span>
+                {/if}
+              </div>
+            </div>
+          {/if}
+        </div>
       </div>
 
       <!-- Filename Template -->
@@ -405,14 +532,14 @@
       <!-- Custom yt-dlp Args -->
       <div class="field-group">
         <label class="field-label" for="ufd-set-args">
-          Custom yt-dlp args (หนึ่งตัวเลือกต่อบรรทัด)
+          Custom yt-dlp args (รองรับหลายตัวเลือกต่อบรรทัดและ quote)
         </label>
         <textarea
           id="ufd-set-args"
           class="input-field mono-num"
           rows="3"
           bind:value={customArgsText}
-          placeholder="--no-mtime&#10;--embed-thumbnail"
+          placeholder={`--proxy "http://127.0.0.1:8080"\n--no-mtime`}
           spellcheck="false"
         ></textarea>
       </div>
@@ -489,15 +616,47 @@
     gap: var(--space-4);
   }
 
-  .inline-error {
+  .inline-error,
+  .inline-ok {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: var(--space-2);
+    width: 100%;
     padding: var(--space-2) var(--space-3);
     border-left: 2px solid var(--color-err);
     background: var(--color-paper-2);
     color: var(--color-ink);
     font-size: 12px;
+  }
+
+  .inline-ok {
+    border-left-color: var(--color-ok);
+  }
+
+  .inline-error .status-dot,
+  .inline-ok .status-dot {
+    margin-top: 4px;
+    flex-shrink: 0;
+  }
+
+  .cookie-test-body {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .checkbox-row {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    font-size: 12px;
+    color: var(--color-ink);
+    cursor: pointer;
+    margin-top: var(--space-1);
+  }
+
+  .checkbox-row input[type="checkbox"] {
+    accent-color: var(--color-accent);
   }
 
   .inline-warn {

@@ -7,11 +7,13 @@
   import StatusBar from "./components/StatusBar.svelte";
   import ToolManagerDrawer from "./components/ToolManagerDrawer.svelte";
   import TransferQueue from "./components/TransferQueue.svelte";
+  import { extractUrlsFromText } from "./lib/format";
   import { appState } from "./lib/stores.svelte";
 
   type SettingsFocusSection = "none" | "cookies" | "output_dir";
 
   let settingsFocus = $state<SettingsFocusSection>("none");
+  let isDraggingUrl = $state(false);
 
   const needsSetup = $derived(Boolean(appState.tools?.needs_setup));
   const isToolsOpen = $derived(appState.activeDrawer === "tools");
@@ -79,6 +81,11 @@
 
   async function handleGlobalKeydown(event: KeyboardEvent): Promise<void> {
     if (event.key === "Escape") {
+      if (appState.closeConfirmOpen) {
+        event.preventDefault();
+        appState.dismissCloseConfirm();
+        return;
+      }
       if (appState.activeDrawer !== "none") {
         event.preventDefault();
         closeActiveDrawer();
@@ -102,7 +109,7 @@
     }
 
     if (event.key.toLowerCase() === "v" && !event.shiftKey) {
-      if (needsSetup || appState.activeDrawer !== "none") {
+      if (needsSetup || appState.activeDrawer !== "none" || appState.closeConfirmOpen) {
         return;
       }
       if (isEditableElement(document.activeElement)) {
@@ -111,9 +118,12 @@
       event.preventDefault();
       try {
         const text = (await navigator.clipboard.readText()).trim();
-        if (text && /^https?:\/\//i.test(text)) {
-          appState.setIntakeUrl(text);
-          await appState.fetchMedia(text, false);
+        const urls = extractUrlsFromText(text);
+        if (urls.length >= 2) {
+          await appState.enqueueBatchUrls(urls);
+        } else if (urls.length === 1) {
+          appState.setIntakeUrl(urls[0]);
+          await appState.fetchMedia(urls[0], false);
         } else if (text) {
           appState.setIntakeUrl(text);
           appState.setNotice({
@@ -127,6 +137,46 @@
           message: `อ่านคลิปบอร์ดไม่สำเร็จ: ${err instanceof Error ? err.message : String(err)}`,
         });
       }
+    }
+  }
+
+  function handleDragOver(event: DragEvent): void {
+    if (needsSetup || appState.activeDrawer !== "none") {
+      return;
+    }
+    const types = event.dataTransfer?.types;
+    if (!types || (!types.includes("text/uri-list") && !types.includes("text/plain"))) {
+      return;
+    }
+    event.preventDefault();
+    isDraggingUrl = true;
+  }
+
+  function handleDragLeave(event: DragEvent): void {
+    if (event.currentTarget === event.target) {
+      isDraggingUrl = false;
+    }
+  }
+
+  async function handleDrop(event: DragEvent): Promise<void> {
+    isDraggingUrl = false;
+    if (needsSetup || appState.activeDrawer !== "none") {
+      return;
+    }
+    const raw =
+      event.dataTransfer?.getData("text/uri-list") ||
+      event.dataTransfer?.getData("text/plain") ||
+      "";
+    const urls = extractUrlsFromText(raw);
+    if (urls.length === 0) {
+      return;
+    }
+    event.preventDefault();
+    if (urls.length >= 2) {
+      await appState.enqueueBatchUrls(urls);
+    } else {
+      appState.setIntakeUrl(urls[0]);
+      await appState.fetchMedia(urls[0], false);
     }
   }
 
@@ -146,7 +196,14 @@
 
 <svelte:window onkeydown={handleGlobalKeydown} />
 
-<div class="app-frame">
+<div
+  class="app-frame"
+  data-dragging={isDraggingUrl ? "true" : undefined}
+  role="presentation"
+  ondragover={handleDragOver}
+  ondragleave={handleDragLeave}
+  ondrop={handleDrop}
+>
   {#if appState.initializing && !appState.tools}
     <main class="boot-state" aria-live="polite">
       <span class="wordmark">[ ufd ]</span>
@@ -201,6 +258,7 @@
       class="notice-strip"
       role={appState.notice.kind === "error" ? "alert" : "status"}
       data-kind={appState.notice.kind}
+      data-drawer-open={appState.activeDrawer !== "none" ? "true" : undefined}
     >
       <span
         class="status-dot"
@@ -238,6 +296,45 @@
     focusSection={settingsFocus}
     onClose={closeActiveDrawer}
   />
+
+  {#if appState.closeConfirmOpen}
+    <div class="confirm-backdrop" role="presentation">
+      <div
+        class="confirm-dialog"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="ufd-close-confirm-title"
+      >
+        <h2 id="ufd-close-confirm-title">กำลังมีงานดาวน์โหลดทำงานอยู่</h2>
+        <p class="confirm-body">
+          เลือกวิธีจัดการเมื่อปิดหน้าต่างโปรแกรม
+        </p>
+        <div class="confirm-actions">
+          <button
+            type="button"
+            class="btn btn-primary"
+            onclick={() => appState.hideToTray()}
+          >
+            พับลง System Tray
+          </button>
+          <button
+            type="button"
+            class="btn"
+            onclick={() => appState.quitApp()}
+          >
+            ยกเลิกงานและปิดโปรแกรม
+          </button>
+          <button
+            type="button"
+            class="btn btn-ghost"
+            onclick={() => appState.dismissCloseConfirm()}
+          >
+            ทำต่อ
+          </button>
+        </div>
+      </div>
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -248,6 +345,11 @@
     overflow-x: clip;
     background: var(--color-paper);
     color: var(--color-ink);
+  }
+
+  .app-frame[data-dragging="true"] {
+    outline: 2px solid var(--color-accent);
+    outline-offset: -2px;
   }
 
   .boot-state {
@@ -342,6 +444,51 @@
     border-radius: var(--radius-frame);
     font-size: 12px;
     color: var(--color-ink);
+  }
+
+  .notice-strip[data-drawer-open="true"] {
+    left: var(--space-4);
+    right: auto;
+  }
+
+  .confirm-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 70;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: var(--space-4);
+    background: oklch(15% 0.008 72 / 0.55);
+  }
+
+  .confirm-dialog {
+    width: min(420px, 100%);
+    padding: var(--space-5);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    background: var(--color-paper);
+    border: 1px solid var(--color-rule);
+    border-radius: var(--radius-frame);
+    color: var(--color-ink);
+  }
+
+  .confirm-dialog h2 {
+    font-size: 15px;
+    font-weight: var(--weight-semibold);
+  }
+
+  .confirm-body {
+    font-size: 13px;
+    color: var(--color-muted);
+  }
+
+  .confirm-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    margin-top: var(--space-1);
   }
 
   .notice-strip[data-kind="ok"] {

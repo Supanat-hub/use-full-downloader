@@ -255,6 +255,7 @@ fn mark_cancelled(entry: &mut JobEntry) -> (u64, DownloadJob) {
     entry.job.status = JobStatus::Cancelled;
     entry.job.speed = None;
     entry.job.eta = None;
+    entry.job.stream_label = None;
     entry.seq += 1;
     (entry.seq, entry.job.clone())
 }
@@ -292,6 +293,7 @@ fn fail_job(inner: &Inner, job_id: &str, kind: ErrorKind, message: String, raw_s
         };
         job.speed = None;
         job.eta = None;
+        job.stream_label = None;
         true
     });
 }
@@ -301,6 +303,7 @@ fn apply_telemetry_event(
     job_id: &str,
     event: TelemetryEvent,
     last_progress_emit: &mut Option<Instant>,
+    saw_stream_finished: &mut bool,
 ) {
     update_job(inner, job_id, |job| match event {
         TelemetryEvent::Progress {
@@ -309,17 +312,50 @@ fn apply_telemetry_event(
             total,
             speed,
             eta,
+            vcodec,
+            acodec,
         } => {
             let status_changed = job.status != JobStatus::Downloading;
             if status_changed {
                 job.status = JobStatus::Downloading;
             }
+
+            let stream_advanced =
+                job.stream_index == 0 || (*saw_stream_finished && status != "finished");
+            if stream_advanced {
+                job.stream_index = job.stream_index.saturating_add(1);
+                *saw_stream_finished = false;
+            }
+
+            let prev_label = job.stream_label.clone();
+            let v_present = vcodec
+                .as_deref()
+                .is_some_and(|v| !v.eq_ignore_ascii_case("none"));
+            let a_present = acodec
+                .as_deref()
+                .is_some_and(|a| !a.eq_ignore_ascii_case("none"));
+            let v_none = vcodec
+                .as_deref()
+                .is_some_and(|v| v.eq_ignore_ascii_case("none"));
+            let a_none = acodec
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case("none"));
+            if v_present && a_none {
+                job.stream_label = Some("วิดีโอ".to_string());
+            } else if a_present && v_none {
+                job.stream_label = Some("เสียง".to_string());
+            } else if v_present && a_present {
+                job.stream_label = None;
+            }
+            let label_changed = job.stream_label != prev_label;
+
             job.downloaded = downloaded;
             job.total = total;
             if status == "finished" {
                 job.progress = 100.0;
                 job.speed = None;
                 job.eta = None;
+                *saw_stream_finished = true;
             } else {
                 job.speed = speed;
                 job.eta = eta;
@@ -330,6 +366,8 @@ fn apply_telemetry_event(
 
             let now = Instant::now();
             let should_emit = status_changed
+                || stream_advanced
+                || label_changed
                 || status == "finished"
                 || last_progress_emit
                     .is_none_or(|last| now.duration_since(last) >= PROGRESS_EMIT_INTERVAL);
@@ -338,16 +376,32 @@ fn apply_telemetry_event(
             }
             should_emit
         }
-        TelemetryEvent::PostProcess { .. } => {
+        TelemetryEvent::PostProcess { name, .. } => {
             let status_changed = job.status != JobStatus::PostProcessing;
+            let next_label = if name.is_empty() { None } else { Some(name) };
+            let label_changed = job.stream_label != next_label;
             job.status = JobStatus::PostProcessing;
+            job.stream_label = next_label;
             job.speed = None;
             job.eta = None;
-            status_changed
+            status_changed || label_changed
         }
         TelemetryEvent::OutputFile(path) => {
             job.output_path = Some(path);
             true
+        }
+        TelemetryEvent::Title(title) => {
+            let trimmed = title.trim();
+            if !trimmed.is_empty()
+                && (job.title == job.url
+                    || job.title.starts_with("http://")
+                    || job.title.starts_with("https://"))
+            {
+                job.title = trimmed.to_string();
+                true
+            } else {
+                false
+            }
         }
     });
 }
@@ -472,6 +526,7 @@ async fn run_job_inner(inner: &Arc<Inner>, job_id: &str, cancel_rx: &mut watch::
                 let mut reader = BufReader::new(stdout);
                 let mut buf = Vec::with_capacity(512);
                 let mut last_progress_emit = None;
+                let mut saw_stream_finished = false;
                 loop {
                     buf.clear();
                     match reader.read_until(b'\n', &mut buf).await {
@@ -484,6 +539,7 @@ async fn run_job_inner(inner: &Arc<Inner>, job_id: &str, cancel_rx: &mut watch::
                                     &job_id,
                                     event,
                                     &mut last_progress_emit,
+                                    &mut saw_stream_finished,
                                 );
                             }
                         }
@@ -545,6 +601,7 @@ async fn run_job_inner(inner: &Arc<Inner>, job_id: &str, cancel_rx: &mut watch::
                     job.progress = 100.0;
                     job.speed = None;
                     job.eta = None;
+                    job.stream_label = None;
                     true
                 });
                 return;
@@ -664,6 +721,40 @@ impl QueueScheduler {
             .any(|e| e.job.status.is_active())
     }
 
+    pub fn active_job_count(&self) -> usize {
+        self.inner
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|e| e.job.status.is_active())
+            .count()
+    }
+
+    pub fn remove_job(&self, job_id: &str) -> bool {
+        {
+            let mut jobs = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(pos) = jobs.iter().position(|e| e.job.id == job_id) else {
+                return false;
+            };
+            if jobs[pos].job.status.is_active() {
+                return false;
+            }
+            jobs.remove(pos);
+        }
+        self.inner
+            .handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(job_id);
+        self.inner
+            .emit_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(job_id);
+        true
+    }
+
     pub fn list_jobs(&self) -> Vec<DownloadJob> {
         self.inner
             .jobs
@@ -688,6 +779,8 @@ impl QueueScheduler {
             speed: None,
             eta: None,
             output_path: None,
+            stream_index: 0,
+            stream_label: None,
             request: req,
         };
 
@@ -834,6 +927,11 @@ mod tests {
             ffmpeg_dir: None,
             js_runtime: None,
             disable_js_runtime_flag: false,
+            clip_start: None,
+            clip_end: None,
+            embed_metadata: false,
+            sponsorblock_remove: false,
+            rate_limit: None,
         }
     }
 
@@ -1367,5 +1465,94 @@ mod tests {
         );
 
         scheduler.cancel_all_and_wait().await;
+    }
+
+    #[tokio::test]
+    async fn remove_job_rejects_active_and_removes_terminal_and_gate() {
+        let factory: CommandFactory = Arc::new(|_path: &Path, args: &[String]| {
+            if args.iter().any(|a| a.contains("slow")) {
+                shell_command(sleep_script())
+            } else {
+                shell_command(fast_done_script())
+            }
+        });
+
+        let scheduler = QueueScheduler::new_for_test(2, Arc::new(|_| {}), fake_resolver(), factory);
+        let fast = scheduler.enqueue(
+            "Fast".to_string(),
+            "MP4".to_string(),
+            sample_request("https://example.com/fast"),
+        );
+        let done = wait_until(Duration::from_secs(5), || !scheduler.has_active_jobs()).await;
+        assert!(done);
+
+        let slow = scheduler.enqueue(
+            "Slow".to_string(),
+            "MP4".to_string(),
+            sample_request("https://example.com/slow"),
+        );
+        assert_eq!(scheduler.active_job_count(), 1);
+        assert!(!scheduler.remove_job(&slow.id));
+        assert!(!scheduler.remove_job("non-existent-id"));
+        assert!(scheduler.remove_job(&fast.id));
+        assert!(
+            !scheduler
+                .inner
+                .emit_gate
+                .lock()
+                .unwrap()
+                .contains_key(&fast.id)
+        );
+        assert_eq!(scheduler.list_jobs().len(), 1);
+        assert_eq!(scheduler.list_jobs()[0].id, slow.id);
+
+        scheduler.cancel_all_and_wait().await;
+        assert_eq!(scheduler.active_job_count(), 0);
+        assert!(scheduler.remove_job(&slow.id));
+        assert!(scheduler.list_jobs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn scheduler_tracks_multi_stream_index_and_labels_and_updates_url_title() {
+        #[cfg(windows)]
+        fn multi_stream_script() -> &'static str {
+            "echo UFD_TITLE^|Real Video Title & echo UFD_PROG^|downloading^|50^|100^|NA^|10^|5^|avc1^|none & echo UFD_PROG^|finished^|100^|100^|NA^|NA^|NA^|avc1^|none & echo UFD_PROG^|downloading^|25^|50^|NA^|10^|2^|none^|mp4a & echo UFD_PROG^|finished^|50^|50^|NA^|NA^|NA^|none^|mp4a & echo UFD_PP^|started^|Merger & echo UFD_FILE^|C:\\temp\\merged.mp4"
+        }
+
+        #[cfg(not(windows))]
+        fn multi_stream_script() -> &'static str {
+            "echo 'UFD_TITLE|Real Video Title'; echo 'UFD_PROG|downloading|50|100|NA|10|5|avc1|none'; echo 'UFD_PROG|finished|100|100|NA|NA|NA|avc1|none'; echo 'UFD_PROG|downloading|25|50|NA|10|2|none|mp4a'; echo 'UFD_PROG|finished|50|50|NA|NA|NA|none|mp4a'; echo 'UFD_PP|started|Merger'; echo 'UFD_FILE|/tmp/merged.mp4'"
+        }
+
+        let events: Arc<Mutex<Vec<DownloadJob>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_clone = Arc::clone(&events);
+        let emit: EmitFn = Arc::new(move |job| {
+            events_clone.lock().unwrap().push(job);
+        });
+        let factory: CommandFactory =
+            Arc::new(|_path: &Path, _args: &[String]| shell_command(multi_stream_script()));
+
+        let scheduler = QueueScheduler::new_for_test(1, emit, fake_resolver(), factory);
+        let url = "https://example.com/raw-url";
+        let job = scheduler.enqueue(url.to_string(), "MP4".to_string(), sample_request(url));
+
+        let finished = wait_until(Duration::from_secs(5), || !scheduler.has_active_jobs()).await;
+        assert!(finished);
+
+        let recorded = events.lock().unwrap().clone();
+        assert!(recorded
+            .iter()
+            .any(|j| j.id == job.id && j.stream_index == 1 && j.stream_label.as_deref() == Some("วิดีโอ")));
+        assert!(recorded
+            .iter()
+            .any(|j| j.id == job.id && j.stream_index == 2 && j.stream_label.as_deref() == Some("เสียง")));
+        assert!(recorded
+            .iter()
+            .any(|j| j.id == job.id && j.status == JobStatus::PostProcessing && j.stream_label.as_deref() == Some("Merger")));
+
+        let final_job = scheduler.list_jobs().into_iter().find(|j| j.id == job.id).unwrap();
+        assert_eq!(final_job.title, "Real Video Title");
+        assert_eq!(final_job.status, JobStatus::Done);
+        assert_eq!(final_job.stream_label, None);
     }
 }

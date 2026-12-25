@@ -1,6 +1,6 @@
 [package]
 name = "use-full-downloader"
-version = "3.0.1"
+version = "3.1.0"
 description = "YouTube & Media Downloader desktop app"
 authors = ["use-full-downloader contributors"]
 edition = "2021"
@@ -18,6 +18,8 @@ tauri-plugin-updater = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-process = "2"
 tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-notification = "2"
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }

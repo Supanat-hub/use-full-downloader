@@ -2,6 +2,8 @@ export type UiMode = "simple" | "advanced";
 
 export type ThemeMode = "auto" | "light" | "dark";
 
+export type CloseBehavior = "hide_to_tray" | "ask" | "quit";
+
 export type DefaultPreset =
   | "best_mp4"
   | "best_mkv"
@@ -33,6 +35,18 @@ export interface AppConfig {
   custom_paths: CustomToolPaths;
   filename_template: string;
   custom_ytdlp_args: string[];
+  close_behavior: CloseBehavior;
+  notify_on_complete: boolean;
+  embed_metadata: boolean;
+  sponsorblock_remove: boolean;
+  rate_limit: string | null;
+}
+
+export interface CookieTestResult {
+  ok: boolean;
+  kind: ErrorKind | null;
+  message: string;
+  detail: string;
 }
 
 export type ToolId = "yt_dlp" | "ffmpeg" | "ffprobe" | "deno";
@@ -168,6 +182,11 @@ export interface DownloadRequest {
   ffmpeg_dir: string | null;
   js_runtime: ResolvedJsRuntime | null;
   disable_js_runtime_flag: boolean;
+  clip_start: string | null;
+  clip_end: string | null;
+  embed_metadata: boolean;
+  sponsorblock_remove: boolean;
+  rate_limit: string | null;
 }
 
 export type JobStatus =
@@ -191,6 +210,8 @@ export interface DownloadJob {
   speed: number | null;
   eta: number | null;
   output_path: string | null;
+  stream_index: number;
+  stream_label: string | null;
   request: DownloadRequest;
 }
 
@@ -205,6 +226,10 @@ export interface EnqueueItem {
   playlist_title: string | null;
   write_subs: boolean;
   sub_langs: string | null;
+  clip_start: string | null;
+  clip_end: string | null;
+  embed_metadata: boolean;
+  sponsorblock_remove: boolean;
 }
 
 export interface AppUpdateInfo {

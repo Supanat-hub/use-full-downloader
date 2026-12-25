@@ -154,3 +154,42 @@ export function dedupeErrorLines(detail?: string | null): string {
   }
   return kept.join("\n").trim();
 }
+
+export function extractUrlsFromText(raw?: string | null): string[] {
+  if (!raw) {
+    return [];
+  }
+  const matches = raw.match(/https?:\/\/[^\s<>"']+/gi) ?? [];
+  const seen = new Set<string>();
+  const urls: string[] = [];
+  for (const match of matches) {
+    const cleaned = match.replace(/[),.\]>!?;:]+$/g, "");
+    if (cleaned && !seen.has(cleaned)) {
+      seen.add(cleaned);
+      urls.push(cleaned);
+    }
+  }
+  return urls;
+}
+
+export function isValidClipTimestamp(raw?: string | null): boolean {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) {
+    return true;
+  }
+  const parts = trimmed.split(":");
+  if (parts.length < 1 || parts.length > 3) {
+    return false;
+  }
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (i === parts.length - 1) {
+      if (!/^\d+(?:\.\d+)?$/.test(part)) {
+        return false;
+      }
+    } else if (!/^\d+$/.test(part)) {
+      return false;
+    }
+  }
+  return true;
+}

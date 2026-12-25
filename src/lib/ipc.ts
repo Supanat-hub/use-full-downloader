@@ -4,6 +4,8 @@ import type {
   AppConfig,
   AppUpdateInfo,
   CheckResult,
+  CookiesBrowser,
+  CookieTestResult,
   DownloadJob,
   EnqueueItem,
   MediaInfo,
@@ -19,6 +21,7 @@ export const EVENTS = {
   TOOL_UPDATE_PROGRESS: "tool-update-progress",
   TOOL_ROLLBACK_NOTICE: "tool-rollback-notice",
   APP_UPDATE_AVAILABLE: "app-update-available",
+  CLOSE_CONFIRM_REQUESTED: "close-confirm-requested",
 } as const;
 
 export function getConfig(): Promise<AppConfig> {
@@ -55,6 +58,20 @@ export function fetchMedia(
   return invoke<MediaInfo>("fetch_media", { url, includePlaylist });
 }
 
+export function cancelFetch(): Promise<boolean> {
+  return invoke<boolean>("cancel_fetch");
+}
+
+export function testCookies(
+  cookiesBrowser: CookiesBrowser | null,
+  cookiesFile: string | null,
+): Promise<CookieTestResult> {
+  return invoke<CookieTestResult>("test_cookies", {
+    cookiesBrowser,
+    cookiesFile,
+  });
+}
+
 export function getThumbnail(url: string): Promise<string> {
   return invoke<string>("get_thumbnail", { url });
 }
@@ -71,8 +88,20 @@ export function cancelJob(jobId: string): Promise<boolean> {
   return invoke<boolean>("cancel_job", { jobId });
 }
 
+export function removeJob(jobId: string): Promise<boolean> {
+  return invoke<boolean>("remove_job", { jobId });
+}
+
 export function clearFinished(): Promise<void> {
   return invoke<void>("clear_finished");
+}
+
+export function hideToTray(): Promise<void> {
+  return invoke<void>("hide_to_tray");
+}
+
+export function quitApp(): Promise<void> {
+  return invoke<void>("quit_app");
 }
 
 export function retryWithYtDlpUpdate(jobId: string): Promise<void> {
@@ -124,5 +153,11 @@ export function onAppUpdateAvailable(
 ): Promise<UnlistenFn> {
   return listen<AppUpdateInfo>(EVENTS.APP_UPDATE_AVAILABLE, (event) => {
     handler(event.payload);
+  });
+}
+
+export function onCloseConfirmRequested(handler: () => void): Promise<UnlistenFn> {
+  return listen(EVENTS.CLOSE_CONFIRM_REQUESTED, () => {
+    handler();
   });
 }

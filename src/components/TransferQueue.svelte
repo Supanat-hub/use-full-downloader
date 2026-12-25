@@ -23,7 +23,6 @@
     onOpenToolManager,
   }: Props = $props();
 
-  let dismissedIds = $state<Set<string>>(new Set());
   let retryingIds = $state<Set<string>>(new Set());
 
   function isActiveStatus(status: JobStatus): boolean {
@@ -39,23 +38,27 @@
     return isActiveStatus(job.status);
   }
 
-  const visibleJobs = $derived(
-    appState.queue.filter((job) => isActiveJob(job) || !dismissedIds.has(job.id)),
-  );
+  const visibleJobs = $derived(appState.queue);
   const activeCount = $derived(appState.queue.filter(isActiveJob).length);
   const finishedCount = $derived(appState.queue.filter((job) => !isActiveJob(job)).length);
   const ytdlpChannel = $derived(appState.config?.ytdlp_channel ?? "stable");
 
-  function statusLabel(status: JobStatus): string {
-    switch (status.type) {
+  function statusLabel(job: DownloadJob): string {
+    switch (job.status.type) {
       case "queued":
         return "รอคิว";
       case "fetching":
         return "กำลังเตรียมข้อมูล";
       case "downloading":
+        if (job.stream_label) {
+          return `กำลังดาวน์โหลด (${job.stream_label})`;
+        }
+        if (job.stream_index > 1) {
+          return `กำลังดาวน์โหลด (สตรีม ${job.stream_index})`;
+        }
         return "กำลังดาวน์โหลด";
       case "post_processing":
-        return "กำลังรวมไฟล์";
+        return job.stream_label ? `กำลังรวมไฟล์ (${job.stream_label})` : "กำลังรวมไฟล์";
       case "done":
         return "เสร็จสมบูรณ์";
       case "cancelled":
@@ -150,16 +153,12 @@
     return "";
   }
 
-  function dismissJob(jobId: string): void {
-    const next = new Set(dismissedIds);
-    next.add(jobId);
-    dismissedIds = next;
+  async function dismissJob(jobId: string): Promise<void> {
+    await appState.removeJob(jobId);
   }
 
   async function handleClearFinished(): Promise<void> {
-    if (await appState.clearFinished()) {
-      dismissedIds = new Set();
-    }
+    await appState.clearFinished();
   }
 
   async function handleRetry(job: DownloadJob): Promise<void> {
@@ -182,10 +181,14 @@
         playlist_title: job.request.playlist_title,
         write_subs: job.request.write_subs,
         sub_langs: job.request.sub_langs,
+        clip_start: job.request.clip_start,
+        clip_end: job.request.clip_end,
+        embed_metadata: job.request.embed_metadata,
+        sponsorblock_remove: job.request.sponsorblock_remove,
       };
       const added = await appState.enqueue([item]);
       if (added.length > 0) {
-        dismissJob(job.id);
+        await dismissJob(job.id);
       }
     } finally {
       const after = new Set(retryingIds);
@@ -351,7 +354,7 @@
               <div class="row-meta">
                 <span class="badge">{job.format_label}</span>
                 <span class="row-status-text" data-state={dotState(job.status)}>
-                  {statusLabel(job.status)}
+                  {statusLabel(job)}
                 </span>
                 {#if telemetry}
                   <span class="row-telemetry mono-num">{telemetry}</span>

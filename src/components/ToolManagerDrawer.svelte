@@ -21,7 +21,7 @@
 
   let { isOpen, onClose }: Props = $props();
 
-  let appVersion = $state("3.0.0");
+  let appVersion = $state("3.1.0");
   let checkingUpdates = $state(false);
   let checkingAppUpdate = $state(false);
   let installingAppUpdate = $state(false);

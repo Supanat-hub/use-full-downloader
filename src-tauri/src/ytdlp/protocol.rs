@@ -5,9 +5,10 @@ use crate::ytdlp::dto::{parse_opt_f64_str, parse_opt_u64_str};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-const PROG_TEMPLATE: &str = "download:UFD_PROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s";
+const PROG_TEMPLATE: &str = "download:UFD_PROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(info.vcodec)s|%(info.acodec)s";
 const PP_TEMPLATE: &str = "postprocess:UFD_PP|%(progress.status)s|%(progress.postprocessor)s";
 const FILE_PRINT_TEMPLATE: &str = "after_move:UFD_FILE|%(filepath)s";
+const TITLE_PRINT_TEMPLATE: &str = "before_dl:UFD_TITLE|%(title)s";
 const PLAYLIST_PREFIX: &str = "%(playlist_title)s/";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -28,6 +29,16 @@ pub struct DownloadRequest {
     pub ffmpeg_dir: Option<PathBuf>,
     pub js_runtime: Option<ResolvedJsRuntime>,
     pub disable_js_runtime_flag: bool,
+    #[serde(default)]
+    pub clip_start: Option<String>,
+    #[serde(default)]
+    pub clip_end: Option<String>,
+    #[serde(default)]
+    pub embed_metadata: bool,
+    #[serde(default)]
+    pub sponsorblock_remove: bool,
+    #[serde(default)]
+    pub rate_limit: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -39,12 +50,15 @@ pub enum TelemetryEvent {
         total: Option<u64>,
         speed: Option<f64>,
         eta: Option<u64>,
+        vcodec: Option<String>,
+        acodec: Option<String>,
     },
     PostProcess {
         status: String,
         name: String,
     },
     OutputFile(PathBuf),
+    Title(String),
 }
 
 fn push_ffmpeg_args(args: &mut Vec<String>, ffmpeg_dir: Option<&Path>) {
@@ -191,6 +205,8 @@ pub fn build_download_args(req: &DownloadRequest) -> Vec<String> {
         PP_TEMPLATE.to_string(),
         "--print".to_string(),
         FILE_PRINT_TEMPLATE.to_string(),
+        "--print".to_string(),
+        TITLE_PRINT_TEMPLATE.to_string(),
         "--no-playlist".to_string(),
         "-P".to_string(),
         req.output_dir.to_string_lossy().into_owned(),
@@ -290,16 +306,167 @@ pub fn build_download_args(req: &DownloadRequest) -> Vec<String> {
         }
     }
 
+    if let Ok(Some(section)) =
+        format_download_section(req.clip_start.as_deref(), req.clip_end.as_deref())
+    {
+        args.push("--download-sections".to_string());
+        args.push(section);
+        args.push("--force-keyframes-at-cuts".to_string());
+    }
+
+    if req.embed_metadata {
+        args.push("--embed-metadata".to_string());
+        args.push("--embed-chapters".to_string());
+        args.push("--embed-thumbnail".to_string());
+    }
+
+    if req.sponsorblock_remove {
+        args.push("--sponsorblock-remove".to_string());
+        args.push("sponsor".to_string());
+    }
+
+    if let Ok(Some(limit)) = normalize_rate_limit(req.rate_limit.as_deref()) {
+        args.push("-r".to_string());
+        args.push(limit);
+    }
+
     push_ffmpeg_args(&mut args, req.ffmpeg_dir.as_deref());
     push_js_runtime_args(&mut args, req.js_runtime.as_ref(), req.disable_js_runtime_flag);
     push_cookie_args(&mut args, req.cookies_browser.clone(), req.cookies_file.as_deref());
 
-    // Filter bare "--" so user custom args cannot break the URL end-of-options separator.
-    args.extend(req.custom_args.iter().filter(|a| a.as_str() != "--").cloned());
+    // Expand quote-aware multi-token lines and filter bare "--" so user custom args cannot break URL separator.
+    match expand_custom_args(&req.custom_args) {
+        Ok(expanded) => args.extend(expanded),
+        Err(_) => args.extend(req.custom_args.iter().filter(|a| a.as_str() != "--").cloned()),
+    }
 
     args.push("--".to_string());
     args.push(req.url.clone());
     args
+}
+
+/// Expands each raw custom-arg line using quote-aware tokenization and drops bare `"--"`.
+pub fn expand_custom_args(lines: &[String]) -> Result<Vec<String>, String> {
+    let mut expanded = Vec::new();
+    for line in lines {
+        for token in split_custom_args(line)? {
+            if token != "--" {
+                expanded.push(token);
+            }
+        }
+    }
+    Ok(expanded)
+}
+
+/// Validates and normalizes an optional `yt-dlp -r` rate limit (e.g. `"5m"` -> `"5M"`).
+pub fn normalize_rate_limit(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+
+    let (num_part, unit_part) = match trimmed.chars().last() {
+        Some(ch) if ch.is_ascii_alphabetic() => {
+            let split_idx = trimmed.len() - ch.len_utf8();
+            (&trimmed[..split_idx], Some(ch.to_ascii_uppercase()))
+        }
+        _ => (trimmed, None),
+    };
+
+    if num_part.is_empty() {
+        return Err(format!("Invalid rate limit '{trimmed}': missing number"));
+    }
+
+    let valid_num = match num_part.split_once('.') {
+        Some((int_p, frac_p)) => {
+            !int_p.is_empty()
+                && !frac_p.is_empty()
+                && int_p.bytes().all(|b| b.is_ascii_digit())
+                && frac_p.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => num_part.bytes().all(|b| b.is_ascii_digit()),
+    };
+
+    if !valid_num {
+        return Err(format!(
+            "Invalid rate limit '{trimmed}': expected digits optionally followed by K, M, or G"
+        ));
+    }
+
+    let unit_str = match unit_part {
+        None => String::new(),
+        Some(u @ ('K' | 'M' | 'G')) => u.to_string(),
+        Some(_) => {
+            return Err(format!(
+                "Invalid rate limit '{trimmed}': unit must be K, M, or G"
+            ));
+        }
+    };
+
+    Ok(Some(format!("{num_part}{unit_str}")))
+}
+
+/// Validates timestamp tokens accepted by `yt-dlp --download-sections` (`SS`, `MM:SS`, `HH:MM:SS`, optional `.ms`).
+pub fn is_valid_timestamp_token(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return false;
+    }
+    for (idx, part) in parts.iter().enumerate() {
+        let is_last = idx == parts.len() - 1;
+        if is_last {
+            match part.split_once('.') {
+                Some((sec, frac)) => {
+                    if sec.is_empty()
+                        || frac.is_empty()
+                        || !sec.bytes().all(|b| b.is_ascii_digit())
+                        || !frac.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        return false;
+                    }
+                }
+                None => {
+                    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                        return false;
+                    }
+                }
+            }
+        } else if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Formats validated clip bounds into a `yt-dlp --download-sections` expression (`*start-end`).
+pub fn format_download_section(
+    start: Option<&str>,
+    end: Option<&str>,
+) -> Result<Option<String>, String> {
+    let start = start.map(str::trim).filter(|s| !s.is_empty());
+    let end = end.map(str::trim).filter(|s| !s.is_empty());
+
+    if start.is_none() && end.is_none() {
+        return Ok(None);
+    }
+
+    if let Some(s) = start {
+        if !is_valid_timestamp_token(s) {
+            return Err(format!("Invalid clip start timestamp: '{s}'"));
+        }
+    }
+    if let Some(e) = end {
+        if !is_valid_timestamp_token(e) {
+            return Err(format!("Invalid clip end timestamp: '{e}'"));
+        }
+    }
+
+    let s = start.unwrap_or("0");
+    let e = end.unwrap_or("inf");
+    Ok(Some(format!("*{s}-{e}")))
 }
 
 /// Quote-aware tokenizer for advanced user arguments passed directly as argv (never via a shell).
@@ -408,28 +575,47 @@ pub fn is_mixed_playlist_url(url: &str) -> bool {
         || has_non_empty_path_segment_after(before_query, "/embed/")
 }
 
+fn parse_codec_token(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("na") {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 /// Parses a single stdout line emitted by our `--progress-template` / `--print` templates.
 pub fn parse_telemetry_line(line: &str) -> Option<TelemetryEvent> {
     let line = line.trim_end_matches(['\r', '\n']);
 
     if let Some(rest) = line.strip_prefix("UFD_PROG|") {
-        let mut parts = rest.split('|');
-        let status = parts.next()?.trim();
-        let downloaded_raw = parts.next()?;
-        let total_raw = parts.next()?;
-        let total_est_raw = parts.next()?;
-        let speed_raw = parts.next()?;
-        let eta_raw = parts.next()?;
-        if status.is_empty() || parts.next().is_some() {
+        let parts: Vec<&str> = rest.split('|').collect();
+        if parts.len() != 6 && parts.len() != 8 {
+            return None;
+        }
+        let status = parts[0].trim();
+        if status.is_empty() {
             return None;
         }
 
+        let vcodec = if parts.len() == 8 {
+            parse_codec_token(Some(parts[6]))
+        } else {
+            None
+        };
+        let acodec = if parts.len() == 8 {
+            parse_codec_token(Some(parts[7]))
+        } else {
+            None
+        };
+
         return Some(TelemetryEvent::Progress {
             status: status.to_string(),
-            downloaded: parse_opt_u64_str(downloaded_raw).unwrap_or(0),
-            total: parse_opt_u64_str(total_raw).or_else(|| parse_opt_u64_str(total_est_raw)),
-            speed: parse_opt_f64_str(speed_raw),
-            eta: parse_opt_u64_str(eta_raw),
+            downloaded: parse_opt_u64_str(parts[1]).unwrap_or(0),
+            total: parse_opt_u64_str(parts[2]).or_else(|| parse_opt_u64_str(parts[3])),
+            speed: parse_opt_f64_str(parts[4]),
+            eta: parse_opt_u64_str(parts[5]),
+            vcodec,
+            acodec,
         });
     }
 
@@ -451,6 +637,14 @@ pub fn parse_telemetry_line(line: &str) -> Option<TelemetryEvent> {
             return None;
         }
         return Some(TelemetryEvent::OutputFile(PathBuf::from(path)));
+    }
+
+    if let Some(title) = line.strip_prefix("UFD_TITLE|") {
+        let trimmed = title.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("na") {
+            return None;
+        }
+        return Some(TelemetryEvent::Title(trimmed.to_string()));
     }
 
     None
@@ -483,6 +677,11 @@ mod tests {
                 source: ToolSource::Managed,
             }),
             disable_js_runtime_flag: false,
+            clip_start: None,
+            clip_end: None,
+            embed_metadata: false,
+            sponsorblock_remove: false,
+            rate_limit: None,
         }
     }
 
@@ -572,11 +771,12 @@ mod tests {
         assert!(args.contains(&"--no-playlist".to_string()));
 
         // Verify verbatim telemetry templates without outer quotes.
-        assert!(args.contains(&"download:UFD_PROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s".to_string()));
+        assert!(args.contains(&"download:UFD_PROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(info.vcodec)s|%(info.acodec)s".to_string()));
         assert!(args.contains(
             &"postprocess:UFD_PP|%(progress.status)s|%(progress.postprocessor)s".to_string()
         ));
         assert!(args.contains(&"after_move:UFD_FILE|%(filepath)s".to_string()));
+        assert!(args.contains(&"before_dl:UFD_TITLE|%(title)s".to_string()));
 
         // Double dash strictly precedes URL.
         let sep_idx = args.iter().position(|a| a == "--").unwrap();
@@ -699,8 +899,43 @@ mod tests {
                 total: Some(4096),
                 speed: Some(512.5),
                 eta: Some(6),
+                vcodec: None,
+                acodec: None,
             })
         );
+
+        assert_eq!(
+            parse_telemetry_line("UFD_PROG|downloading|2048|4096|NA|1024|2|avc1.640028|none"),
+            Some(TelemetryEvent::Progress {
+                status: "downloading".to_string(),
+                downloaded: 2048,
+                total: Some(4096),
+                speed: Some(1024.0),
+                eta: Some(2),
+                vcodec: Some("avc1.640028".to_string()),
+                acodec: Some("none".to_string()),
+            })
+        );
+
+        assert_eq!(
+            parse_telemetry_line("UFD_PROG|downloading|512|1024|NA|256|2|NA|mp4a.40.2"),
+            Some(TelemetryEvent::Progress {
+                status: "downloading".to_string(),
+                downloaded: 512,
+                total: Some(1024),
+                speed: Some(256.0),
+                eta: Some(2),
+                vcodec: None,
+                acodec: Some("mp4a.40.2".to_string()),
+            })
+        );
+
+        assert_eq!(
+            parse_telemetry_line("UFD_TITLE|ทดสอบชื่อวิดีโอ"),
+            Some(TelemetryEvent::Title("ทดสอบชื่อวิดีโอ".to_string()))
+        );
+        assert_eq!(parse_telemetry_line("UFD_TITLE|NA"), None);
+        assert_eq!(parse_telemetry_line("UFD_TITLE|  "), None);
 
         assert_eq!(
             parse_telemetry_line("UFD_PP|started|Merger\r\n"),
@@ -740,5 +975,83 @@ mod tests {
 
         assert!(split_custom_args(r#"--proxy "unclosed"#).is_err());
         assert_eq!(split_custom_args("   ").unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn expand_custom_args_splits_multi_token_lines_and_strips_double_dash() {
+        let lines = vec![
+            r#"--proxy "http://127.0.0.1:8080""#.to_string(),
+            "--".to_string(),
+            "--no-mtime --embed-thumbnail".to_string(),
+        ];
+        assert_eq!(
+            expand_custom_args(&lines).unwrap(),
+            vec![
+                "--proxy",
+                "http://127.0.0.1:8080",
+                "--no-mtime",
+                "--embed-thumbnail",
+            ]
+        );
+    }
+
+    #[test]
+    fn normalize_rate_limit_validates_and_uppercases_unit() {
+        assert_eq!(normalize_rate_limit(None).unwrap(), None);
+        assert_eq!(normalize_rate_limit(Some("  ")).unwrap(), None);
+        assert_eq!(normalize_rate_limit(Some("5m")).unwrap(), Some("5M".to_string()));
+        assert_eq!(normalize_rate_limit(Some("500k")).unwrap(), Some("500K".to_string()));
+        assert_eq!(normalize_rate_limit(Some("1.5G")).unwrap(), Some("1.5G".to_string()));
+        assert_eq!(normalize_rate_limit(Some("1048576")).unwrap(), Some("1048576".to_string()));
+        assert!(normalize_rate_limit(Some("abc")).is_err());
+        assert!(normalize_rate_limit(Some("-5M")).is_err());
+        assert!(normalize_rate_limit(Some("5MB")).is_err());
+    }
+
+    #[test]
+    fn format_download_section_validates_timestamps() {
+        assert_eq!(format_download_section(None, None).unwrap(), None);
+        assert_eq!(format_download_section(Some(""), Some("  ")).unwrap(), None);
+        assert_eq!(
+            format_download_section(Some("01:20"), Some("03:45")).unwrap(),
+            Some("*01:20-03:45".to_string())
+        );
+        assert_eq!(
+            format_download_section(Some("90"), None).unwrap(),
+            Some("*90-inf".to_string())
+        );
+        assert_eq!(
+            format_download_section(None, Some("01:02:03.5")).unwrap(),
+            Some("*0-01:02:03.5".to_string())
+        );
+        assert!(format_download_section(Some("bad"), Some("02:00")).is_err());
+        assert!(format_download_section(Some("01:02:03:04"), None).is_err());
+    }
+
+    #[test]
+    fn download_args_includes_clip_embed_sponsorblock_rate_limit_and_expanded_custom_args() {
+        let mut req = sample_request();
+        req.clip_start = Some("01:10".to_string());
+        req.clip_end = Some("02:20".to_string());
+        req.embed_metadata = true;
+        req.sponsorblock_remove = true;
+        req.rate_limit = Some("5m".to_string());
+        req.custom_args = vec![r#"--proxy "http://127.0.0.1:8080""#.to_string()];
+
+        let args = build_download_args(&req);
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--download-sections", "*01:10-02:20"]));
+        assert!(args.contains(&"--force-keyframes-at-cuts".to_string()));
+        assert!(args.contains(&"--embed-metadata".to_string()));
+        assert!(args.contains(&"--embed-chapters".to_string()));
+        assert!(args.contains(&"--embed-thumbnail".to_string()));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--sponsorblock-remove", "sponsor"]));
+        assert!(args.windows(2).any(|w| w == ["-r", "5M"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--proxy", "http://127.0.0.1:8080"]));
     }
 }

@@ -39,6 +39,15 @@ pub enum YtDlpChannel {
     Nightly,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseBehavior {
+    #[default]
+    HideToTray,
+    Ask,
+    Quit,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CookiesBrowser {
@@ -71,6 +80,15 @@ pub struct AppConfig {
     pub custom_paths: CustomToolPaths,
     pub filename_template: String,
     pub custom_ytdlp_args: Vec<String>,
+    pub close_behavior: CloseBehavior,
+    pub notify_on_complete: bool,
+    pub embed_metadata: bool,
+    pub sponsorblock_remove: bool,
+    pub rate_limit: Option<String>,
+}
+
+fn default_notify_on_complete() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -87,6 +105,11 @@ impl Default for AppConfig {
             custom_paths: CustomToolPaths::default(),
             filename_template: "%(title)s [%(id)s].%(ext)s".to_string(),
             custom_ytdlp_args: Vec::new(),
+            close_behavior: CloseBehavior::default(),
+            notify_on_complete: default_notify_on_complete(),
+            embed_metadata: false,
+            sponsorblock_remove: false,
+            rate_limit: None,
         }
     }
 }
@@ -196,11 +219,42 @@ mod tests {
             },
             filename_template: "%(uploader)s - %(title)s.%(ext)s".to_string(),
             custom_ytdlp_args: vec!["--no-mtime".to_string(), "--embed-thumbnail".to_string()],
+            close_behavior: CloseBehavior::Ask,
+            notify_on_complete: false,
+            embed_metadata: true,
+            sponsorblock_remove: true,
+            rate_limit: Some("5M".to_string()),
         };
 
         save_config_atomic(&path, &cfg).unwrap();
         let loaded = load_config(&path);
         assert_eq!(loaded, cfg);
+    }
+
+    #[test]
+    fn legacy_toml_without_new_fields_uses_defaults() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("legacy.toml");
+        std::fs::write(
+            &path,
+            r#"output_dir = "C:/Downloads"
+ui_mode = "simple"
+theme = "dark"
+max_concurrent = 2
+default_preset = "best_mp4"
+ytdlp_channel = "stable"
+filename_template = "%(title)s [%(id)s].%(ext)s"
+custom_ytdlp_args = []
+"#,
+        )
+        .unwrap();
+
+        let loaded = load_config(&path);
+        assert_eq!(loaded.close_behavior, CloseBehavior::HideToTray);
+        assert!(loaded.notify_on_complete);
+        assert!(!loaded.embed_metadata);
+        assert!(!loaded.sponsorblock_remove);
+        assert_eq!(loaded.rate_limit, None);
     }
 
     #[test]
